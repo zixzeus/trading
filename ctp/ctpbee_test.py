@@ -88,7 +88,7 @@ if __name__ == '__main__':
     code = {"zn2410C24000.SHFE", "zn2410.SHFE"}
     app = CtpBee('ctp', __name__).with_tools(kline)
     info = {
-        "CONNECT_INFO": get_ctpbee_connect_info(use_alt_userid=True),
+        "CONNECT_INFO": get_ctpbee_connect_info(),
         "XMIN": [5],
         "INSTRUMENT_INDEPEND": True,
         "INTERFACE": "ctp",
