@@ -14,3 +14,8 @@ __pycache__/
 
 # OS / Editor files
 .DS_Store
+
+# Local Parquet option data lake & runtime execution state
+data/parquet_lake/
+options/quant_system/runtime_state/
+

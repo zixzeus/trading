@@ -14,3 +14,5 @@ blinker
 quantstats
 debugpy
 tqsdk
+pyarrow
+

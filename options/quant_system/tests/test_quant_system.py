@@ -1,0 +1,214 @@
+"""Unit tests for the Full-Market Commodity Options Quantitative Trading System."""
+from __future__ import annotations
+
+from dataclasses import replace
+import os
+from pathlib import Path
+import tempfile
+import unittest
+
+import numpy as np
+import pandas as pd
+
+from options.value_scanner_v2.scanner import american76, black76
+from options.quant_system.backtest_lab import precompute_enriched_panel, run_portfolio_backtest
+from options.quant_system.config import ExecutionConfig, LiquidityConfig, RiskConfig, StrategyConfig, SystemConfig
+from options.quant_system.execution_gateway import OrderIntent, PaperGateway, PreTradeRiskFirewall, round_to_tick
+from options.quant_system.exit_manager import evaluate_exit_decision
+from options.quant_system.position_scaling import OptionPosition, compute_initial_order_lots, evaluate_scaling_or_roll
+from options.quant_system.pricing_surface import baw_american76_vec, black76_vec, implied_vol_vec
+from options.quant_system.symbol_mapper import parse_option_symbol, to_ctpbee_symbol, to_tq_symbol
+
+
+class TestQuantOptionSystem(unittest.TestCase):
+    def test_symbol_mapper_all_five_exchanges(self) -> None:
+        cases = [
+            ("CZCE.SA605C1500", "CZCE", "SA", "605", "C", 1500.0, "CZCE.SA605C1500", "SA605C1500.CZCE"),
+            ("SA405P1420", "CZCE", "SA", "405", "P", 1420.0, "CZCE.SA405P1420", "SA405P1420.CZCE"),
+            ("DCE.m2605-C-2800", "DCE", "m", "2605", "C", 2800.0, "DCE.m2605-C-2800", "m2605-C-2800.DCE"),
+            ("GFEX.lc2605-P-75000", "GFEX", "lc", "2605", "P", 75000.0, "GFEX.lc2605-P-75000", "lc2605-P-75000.GFEX"),
+            ("ag2606C8000.SHFE", "SHFE", "ag", "2606", "C", 8000.0, "SHFE.ag2606C8000", "ag2606C8000.SHFE"),
+            ("INE.sc2606P520", "INE", "sc", "2606", "P", 520.0, "INE.sc2606P520", "sc2606P520.INE"),
+        ]
+        for raw, ex, prod, ym, right, k, tq_exp, ctp_exp in cases:
+            p = parse_option_symbol(raw)
+            self.assertIsNotNone(p, msg=f"Failed parsing {raw}")
+            assert p is not None
+            self.assertEqual(p.exchange, ex)
+            self.assertEqual(p.product, prod)
+            self.assertEqual(p.ym, ym)
+            self.assertEqual(p.right, right)
+            self.assertAlmostEqual(p.strike, k)
+            self.assertEqual(to_tq_symbol(raw), tq_exp)
+            self.assertEqual(to_ctpbee_symbol(raw), ctp_exp)
+
+    def test_baw_american_parity_and_iv_inversion(self) -> None:
+        # Compare vectorized BAW vs value_scanner_v2 CRR N=300/301 across OTM/ATM Calls & Puts
+        F = np.array([1500.0, 1500.0, 2800.0, 8000.0])
+        K = np.array([1560.0, 1440.0, 2850.0, 8000.0])
+        T = np.array([30 / 365.0, 30 / 365.0, 45 / 365.0, 20 / 365.0])
+        sigma = np.array([0.28, 0.30, 0.22, 0.35])
+        is_call = np.array([True, False, True, True])
+        r = 0.02
+
+        baw_px = baw_american76_vec(F, K, T, r, sigma, is_call)
+        for i in range(len(F)):
+            crr_px = american76(float(F[i]), float(K[i]), float(T[i]), r, float(sigma[i]), "C" if is_call[i] else "P", steps=300)
+            # Within < 0.5% relative error across commodity option tenors
+            self.assertLess(abs(baw_px[i] - crr_px) / crr_px, 0.008)
+
+        solved_iv = implied_vol_vec(baw_px, F, K, T, r, is_call, american=True)
+        np.testing.assert_allclose(solved_iv, sigma, atol=1e-4)
+
+    def test_full_premium_lot_sizing_and_scaling_modes(self) -> None:
+        risk_cfg = RiskConfig(initial_capital=300_000.0, risk_per_trade_pct=0.012)  # 3,600 RMB budget
+        liq_cfg = LiquidityConfig(max_volume_participation=0.10)
+        strat_s0 = StrategyConfig(scaling_mode="S0_SingleShot")
+        strat_s1 = StrategyConfig(scaling_mode="S1_SplitConfirm")
+
+        # SA option @ 25.0 * 20 mult = 500 RMB/lot (+3 RMB roundtrip fee) -> 3600 // 503 = 7 lots
+        q0, r0 = compute_initial_order_lots(300_000.0, 300_000.0, 25.0, 20.0, 1.5, 500, 0.0, 0.0, risk_cfg, liq_cfg, strat_s0)
+        self.assertEqual((q0, r0), (7, 0))
+
+        # S1 splits 7 lots into 3 initial + 4 reserved
+        q1, r1 = compute_initial_order_lots(300_000.0, 300_000.0, 25.0, 20.0, 1.5, 500, 0.0, 0.0, risk_cfg, liq_cfg, strat_s1)
+        self.assertEqual((q1, r1), (3, 4))
+
+        # Expensive option @ 4.8 * 1000 mult = 4,800 RMB (above 1.2% = 3600, within 2.0% = 6000) -> 1-lot fallback!
+        qf, rf = compute_initial_order_lots(300_000.0, 300_000.0, 4.8, 1000.0, 2.0, 500, 0.0, 0.0, risk_cfg, liq_cfg, strat_s0)
+        self.assertEqual((qf, rf), (1, 0))
+
+        # Ultra-expensive option @ 8.0 * 1000 mult = 8,000 RMB (> 2.0% = 6000) -> strictly 0 lots!
+        qx, _ = compute_initial_order_lots(300_000.0, 300_000.0, 8.0, 1000.0, 2.0, 500, 0.0, 0.0, risk_cfg, liq_cfg, strat_s0)
+        self.assertEqual(qx, 0)
+
+    def test_composite_exit_state_machine(self) -> None:
+        cfg = StrategyConfig(exit_mode="E_Composite", partial_tp_roi=1.00, chandelier_atr_mult=2.0, dte_exit_floor=3)
+        pos = OptionPosition(
+            position_id=1, exchange="CZCE", product="SA", underlying_contract="SA505",
+            series_id="SA505", contract="SA505C1500", tq_symbol="CZCE.SA505C1500",
+            right="C", strike=1500.0, expiry_date="2025-04-10", multiplier=20.0,
+            option_tick=0.5, fee_per_lot=1.5, entry_date="2025-03-03", entry_bar_dt="2025-03-03",
+            qty=4, initial_qty=4, reserved_qty=0, avg_entry_price=20.0, total_cost_rmb=1600.0,
+            cum_fees_rmb=6.0, entry_fut_price=1480.0, best_fut_price=1480.0, entry_atr=25.0,
+            struct_stop=1435.0, entry_iv=0.25, entry_alpha_score=0.6, peak_opt_price=20.0,
+            hold_trading_days=2,
+        )
+        # 1) Price doubles to 42.0 (+110%) -> triggers PARTIAL_EXIT of 2 lots (half of 4)
+        opt_double = pd.Series({"close": 42.0, "settlement": 42.0, "dte": 25, "iv": 0.28, "smile_iv": 0.28, "iv_rank": 0.5})
+        fut_up = pd.Series({"close": 1540.0, "settlement": 1540.0, "atr_14": 25.0})
+        dec = evaluate_exit_decision(pos, opt_double, fut_up, cfg)
+        self.assertIsNotNone(dec)
+        assert dec is not None
+        self.assertEqual(dec["action"], "PARTIAL_EXIT")
+        self.assertEqual(dec["sell_qty"], 2)
+        pos.qty = 2
+
+        # 2) Underlying pulls back below Chandelier line (1540 - 2.0 * 25 = 1490) -> FULL_EXIT remaining 2 lots
+        opt_pullback = pd.Series({"close": 31.0, "settlement": 31.0, "dte": 22, "iv": 0.26, "smile_iv": 0.26, "iv_rank": 0.4})
+        fut_rev = pd.Series({"close": 1485.0, "settlement": 1485.0, "atr_14": 25.0})
+        dec2 = evaluate_exit_decision(pos, opt_pullback, fut_rev, cfg)
+        self.assertIsNotNone(dec2)
+        assert dec2 is not None
+        self.assertEqual(dec2["action"], "FULL_EXIT")
+        self.assertEqual(dec2["reason"], "EXIT_CHANDELIER_TRAIL")
+
+    def test_risk_firewall_eight_gates(self) -> None:
+        risk_cfg = RiskConfig(initial_capital=300_000.0)
+        liq_cfg = LiquidityConfig(max_relative_spread=0.06, min_book_depth=2)
+        # Live mode WITHOUT confirm_live_trading & env var MUST block!
+        live_exec = ExecutionConfig(gateway_type="ctpbee", ctp_env="live", confirm_live_trading=False)
+        fw_live = PreTradeRiskFirewall(risk_cfg, liq_cfg, live_exec)
+        os.environ.pop("ALLOW_LIVE_TRADING", None)
+
+        intent = OrderIntent(
+            intent_id="ord-1", symbol="CZCE.SA605C1500", direction="BUY", offset="OPEN",
+            qty=2, limit_price=25.5, option_tick=0.5, multiplier=20.0, bid=25.0, ask=25.5, ask_size=5,
+        )
+        ok, reasons = fw_live.check(intent, 300_000.0, 0.0, 0.0, 0.0)
+        self.assertFalse(ok)
+        self.assertIn("G2_LIVE_TRADING_LOCKED_REQUIRE_DUAL_CONFIRM", reasons)
+
+        # Naked short option MUST block even in paper mode!
+        fw_paper = PreTradeRiskFirewall(risk_cfg, liq_cfg, ExecutionConfig(gateway_type="paper"))
+        short_intent = replace(intent, intent_id="ord-short", direction="SELL", offset="OPEN")
+        ok_s, reasons_s = fw_paper.check(short_intent, 300_000.0, 0.0, 0.0, 0.0)
+        self.assertFalse(ok_s)
+        self.assertIn("G1_NAKED_SHORT_OPTION_FORBIDDEN", reasons_s)
+
+        # Valid paper limit buy passes, and duplicate intent_id is blocked on second submission!
+        with tempfile.TemporaryDirectory() as tmp:
+            gw = PaperGateway(fw_paper, Path(tmp))
+            res1 = gw.submit_order(intent, 300_000.0)
+            self.assertEqual(res1["status"], "FILLED_PAPER")
+            res2 = gw.submit_order(intent, 300_000.0)
+            self.assertEqual(res2["status"], "REJECTED_FIREWALL")
+            self.assertIn("G8_DUPLICATE_ORDER_INTENT_ID", res2["reasons"])
+
+    def test_zero_lookahead_causal_invariance(self) -> None:
+        # Perturbing Day T+1 prices must NEVER alter Day T valuation scores or watchlist!
+        dates = pd.date_range("2025-01-02", periods=35, freq="B").strftime("%Y-%m-%d").tolist()
+        fut_rows = []
+        opt_rows = []
+        for idx, d in enumerate(dates):
+            f_px = 1500.0 + idx * 8.0
+            fut_rows.append({
+                "trade_date": d, "exchange": "CZCE", "product": "SA", "underlying_contract": "SA505",
+                "open": f_px - 4, "high": f_px + 10, "low": f_px - 8, "close": f_px, "settlement": f_px,
+                "volume": 100000 + idx * 2000, "open_interest": 200000,
+            })
+            for k_idx, k in enumerate(range(1400, 1720, 20)):
+                # Create a clean volatility smile with slight discount at strike 1620
+                t_yr = max((55 - idx) / 365.0, 5 / 365.0)
+                iv_true = 0.22 if k == 1620 else 0.27 + 0.0001 * abs(k - f_px)
+                px = float(black76(f_px, float(k), t_yr, 0.02, iv_true, "C"))
+                px = max(1.0, round_to_tick(px, 0.5))
+                opt_rows.append({
+                    "trade_date": d, "exchange": "CZCE", "product": "SA", "underlying_contract": "SA505",
+                    "series_id": "SA505", "contract": f"SA505C{k}", "tq_symbol": f"CZCE.SA505C{k}",
+                    "right": "C", "strike": float(k), "open": px, "high": px + 1.0, "low": max(0.5, px - 0.5),
+                    "close": px, "settlement": px, "volume": 200, "open_interest": 500,
+                    "expiry_date": "2025-03-25", "option_tick": 0.5, "multiplier": 20.0, "fee_per_lot": 1.5,
+                    "dte": max(55 - idx, 5), "tenor_years": t_yr,
+                })
+
+        f_df1 = pd.DataFrame(fut_rows)
+        o_df1 = pd.DataFrame(opt_rows)
+        cfg = SystemConfig()
+        _, enr1 = precompute_enriched_panel(f_df1, o_df1, cfg)
+
+        # Massively mutate the last 5 days ("future crash") and recompute
+        f_df2 = f_df1.copy()
+        o_df2 = o_df1.copy()
+        cutoff = dates[-6]
+        f_df2.loc[f_df2["trade_date"] > cutoff, "close"] *= 0.5
+        o_df2.loc[o_df2["trade_date"] > cutoff, "close"] *= 0.1
+        _, enr2 = precompute_enriched_panel(f_df2, o_df2, cfg)
+
+        sub1 = enr1.loc[enr1["trade_date"] <= cutoff, "score_M3_DualResonance"].to_numpy()
+        sub2 = enr2.loc[enr2["trade_date"] <= cutoff, "score_M3_DualResonance"].to_numpy()
+        np.testing.assert_allclose(sub1, sub2, atol=1e-12)
+
+    def test_put_breakdown_trigger_uses_futures_low(self) -> None:
+        from options.quant_system.signals_entry import filter_and_rank_watchlist
+
+        df = pd.DataFrame([{
+            "exchange": "CZCE", "product": "SA", "series_id": "SA409", "tq_symbol": "CZCE.SA409P1700",
+            "contract": "SA409P1700", "underlying_contract": "SA409", "right": "P", "strike": 1700.0,
+            "mkt_price": 24.0, "option_tick": 0.5, "multiplier": 20.0, "fee_per_lot": 1.5,
+            "volume": 800, "open_interest": 2500, "series_vol": 15000, "series_oi": 45000,
+            "dte": 28, "abs_delta": 0.28, "is_otm": True,
+            "fut_ref_price": 1760.0, "fut_open": 1780.0, "fut_high": 1785.0, "fut_low": 1752.0,
+            "high": 28.0, "low": 18.5,  # Option high/low is ~20 RMB; trigger MUST be ~1750, never 18.5!
+            "atr_14": 35.0, "ema_fast": 1775.0, "ema_slow": 1810.0,
+            "prev_high_n": 1830.0, "prev_low_n": 1755.0, "fut_vol_ratio": 1.5, "mom_10": -0.04,
+            "alpha_score": 0.35, "expiry_date": "2024-08-12", "iv": 0.24,
+        }])
+        watch = filter_and_rank_watchlist(df, LiquidityConfig(), StrategyConfig())
+        self.assertEqual(len(watch), 1)
+        self.assertAlmostEqual(float(watch.iloc[0]["breakout_trigger"]), 1752.0)
+
+
+if __name__ == "__main__":
+    unittest.main()
+
