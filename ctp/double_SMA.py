@@ -1,8 +1,14 @@
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
 from ctpbee import CtpBee, CtpbeeApi
 from ctpbee.constant import *
 from ctpbee import Action
 from ctpbee.indicator.indicator import ma
 from ctpbee_kline import Kline
+from utils.credentials import get_ctpbee_connect_info
 
 
 class ActionMe(Action):
@@ -79,17 +85,7 @@ def create_app():
     kline = Kline()
     app = CtpBee("ctpbee", __name__, action_class=ActionMe).with_tools(kline)  # 在此处我们创建我们的核心App。
     info = {
-        "CONNECT_INFO": {
-            "userid": "230529",
-            # "userid": "181290",
-            "password": "!1995127Zx",
-            "brokerid": "9999",
-            "md_address": "tcp://180.168.146.187:10131",
-            "td_address": "tcp://180.168.146.187:10130",
-            "appid": "simnow_client_test",
-            "auth_code": "0000000000000000",
-            "product_info": "test"
-        },
+        "CONNECT_INFO": get_ctpbee_connect_info(),
         "INTERFACE": "ctp",  # 接口声明
         "TD_FUNC": True,  # 开启交易功能
         "XMIN": [1]
