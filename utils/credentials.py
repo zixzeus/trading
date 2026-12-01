@@ -1,10 +1,15 @@
-"""Credential loader for simulated (SimNow), live CTP, and market-data APIs.
+"""Credential loader for SimNow (Standard & 7x24), live CTP, and market-data APIs.
 
 All account parameters (both simulated and live) are read strictly from OS
 environment variables (such as GitHub Repository Secrets), with fallback to a
 gitignored `.env` file in the repository root for local development. No broker
 IDs, server addresses, account numbers, app IDs, auth codes, or passwords are
 hardcoded in source code.
+
+Supported `CTP_ENV` modes:
+- `"simnow"` (default): SimNow Standard Environment (supports `CTP_SIM_GROUP=1|2|3`)
+- `"simnow_7x24"`: SimNow 7x24 Environment (trading days 16:00-09:00, holidays 16:00-12:00)
+- `"live"`: Production futures broker CTP environment
 """
 from __future__ import annotations
 
@@ -44,49 +49,44 @@ def _require_env(names: list[str], context: str) -> str:
     )
 
 
-def _truthy_env(name: str) -> bool:
-    return os.getenv(name, "").strip().lower() in {"1", "true", "yes", "on"}
-
-
 def get_ctpbee_connect_info(
     env: str | None = None,
     *,
-    use_alt_userid: bool = False,
-    use_backup_front: bool | None = None,
+    sim_group: int | None = None,
     md_address: str | None = None,
     td_address: str | None = None,
 ) -> dict[str, str]:
-    """Return `CONNECT_INFO` mapping for `ctpbee` (`simnow` or `live`)."""
+    """Return `CONNECT_INFO` mapping for `ctpbee` (`simnow`, `simnow_7x24`, or `live`)."""
     load_dotenv()
     mode = (env or os.getenv("CTP_ENV", "simnow")).strip().lower()
-    if mode not in {"simnow", "sim", "live"}:
-        raise ValueError(f"Unsupported CTP_ENV={mode!r}; expected 'simnow' or 'live'.")
+    if mode not in {"simnow", "sim", "simnow_7x24", "sim_7x24", "7x24", "live"}:
+        raise ValueError(
+            f"Unsupported CTP_ENV={mode!r}; expected 'simnow', 'simnow_7x24', or 'live'."
+        )
 
     is_live = mode == "live"
+    is_7x24 = mode in {"simnow_7x24", "sim_7x24", "7x24"}
     prefix = "CTP_LIVE" if is_live else "CTP_SIM"
-    backup = _truthy_env("CTP_USE_BACKUP_FRONT") if use_backup_front is None else use_backup_front
 
-    userid_keys = (
-        [f"{prefix}_USERID_ALT", f"{prefix}_USERID", "CTP_USERID"]
-        if use_alt_userid and not is_live
-        else [f"{prefix}_USERID", "CTP_USERID"]
-    )
-    userid = _require_env(userid_keys, f"CTP ({mode})")
+    userid = _require_env([f"{prefix}_USERID", "CTP_USERID"], f"CTP ({mode})")
     password = _require_env([f"{prefix}_PASSWORD", "CTP_PASSWORD"], f"CTP ({mode})")
 
     def _field(suffix: str) -> str:
         return _require_env([f"{prefix}_{suffix}", f"CTP_{suffix}"], f"CTP ({mode})")
 
-    md_keys = (
-        [f"{prefix}_MD_ADDRESS_BACKUP", f"{prefix}_MD_ADDRESS", "CTP_MD_ADDRESS"]
-        if backup
-        else [f"{prefix}_MD_ADDRESS", "CTP_MD_ADDRESS"]
-    )
-    td_keys = (
-        [f"{prefix}_TD_ADDRESS_BACKUP", f"{prefix}_TD_ADDRESS", "CTP_TD_ADDRESS"]
-        if backup
-        else [f"{prefix}_TD_ADDRESS", "CTP_TD_ADDRESS"]
-    )
+    if is_live:
+        md_keys = ["CTP_LIVE_MD_ADDRESS", "CTP_MD_ADDRESS"]
+        td_keys = ["CTP_LIVE_TD_ADDRESS", "CTP_TD_ADDRESS"]
+    elif is_7x24:
+        md_keys = ["CTP_SIM_7X24_MD_ADDRESS", "CTP_MD_ADDRESS"]
+        td_keys = ["CTP_SIM_7X24_TD_ADDRESS", "CTP_TD_ADDRESS"]
+    else:
+        group = sim_group if sim_group is not None else int(os.getenv("CTP_SIM_GROUP", "1").strip())
+        if group not in {1, 2, 3}:
+            raise ValueError(f"Unsupported CTP_SIM_GROUP={group!r}; expected 1, 2, or 3.")
+        suffix = "" if group == 1 else f"_{group}"
+        md_keys = [f"CTP_SIM_MD_ADDRESS{suffix}", "CTP_SIM_MD_ADDRESS", "CTP_MD_ADDRESS"]
+        td_keys = [f"CTP_SIM_TD_ADDRESS{suffix}", "CTP_SIM_TD_ADDRESS", "CTP_TD_ADDRESS"]
 
     return {
         "userid": userid,
@@ -103,14 +103,14 @@ def get_ctpbee_connect_info(
 def get_pyctp_config(
     env: str | None = None,
     *,
-    use_backup_front: bool | None = None,
+    sim_group: int | None = None,
     front_quote: str | None = None,
     front_trade: str | None = None,
 ) -> dict[str, str]:
     """Return connection parameters formatted for `py_ctp`."""
     info = get_ctpbee_connect_info(
         env,
-        use_backup_front=use_backup_front,
+        sim_group=sim_group,
         md_address=front_quote,
         td_address=front_trade,
     )
