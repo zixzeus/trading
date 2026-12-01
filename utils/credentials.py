@@ -100,32 +100,6 @@ def get_ctpbee_connect_info(
     }
 
 
-def get_pyctp_config(
-    env: str | None = None,
-    *,
-    sim_group: int | None = None,
-    front_quote: str | None = None,
-    front_trade: str | None = None,
-) -> dict[str, str]:
-    """Return connection parameters formatted for `py_ctp`."""
-    info = get_ctpbee_connect_info(
-        env,
-        sim_group=sim_group,
-        md_address=front_quote,
-        td_address=front_trade,
-    )
-    return {
-        "front_trade": info["td_address"],
-        "front_quote": info["md_address"],
-        "broker": info["brokerid"],
-        "investor": info["userid"],
-        "pwd": info["password"],
-        "appid": info["appid"],
-        "auth_code": info["auth_code"],
-        "proc": info["product_info"],
-    }
-
-
 def get_emquant_credentials() -> tuple[str, str]:
     """Return `(username, password)` for EmQuant Choice API."""
     load_dotenv()
