@@ -1,7 +1,10 @@
 """Credential loader for simulated (SimNow), live CTP, and market-data APIs.
 
-Reads from OS environment variables (such as GitHub Actions Secrets) first,
-falling back to a gitignored `.env` file in the repository root for local runs.
+All account parameters (both simulated and live) are read strictly from OS
+environment variables (such as GitHub Repository Secrets), with fallback to a
+gitignored `.env` file in the repository root for local development. No broker
+IDs, server addresses, account numbers, app IDs, auth codes, or passwords are
+hardcoded in source code.
 """
 from __future__ import annotations
 
@@ -10,15 +13,6 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_DOTENV = REPO_ROOT / ".env"
-
-_SIMNOW_DEFAULTS = {
-    "BROKER_ID": "9999",
-    "MD_ADDRESS": "tcp://180.168.146.187:10131",
-    "TD_ADDRESS": "tcp://180.168.146.187:10130",
-    "APPID": "simnow_client_test",
-    "AUTH_CODE": "0000000000000000",
-    "PRODUCT_INFO": "test",
-}
 
 
 def load_dotenv(dotenv_path: Path = DEFAULT_DOTENV) -> None:
@@ -50,10 +44,15 @@ def _require_env(names: list[str], context: str) -> str:
     )
 
 
+def _truthy_env(name: str) -> bool:
+    return os.getenv(name, "").strip().lower() in {"1", "true", "yes", "on"}
+
+
 def get_ctpbee_connect_info(
     env: str | None = None,
     *,
     use_alt_userid: bool = False,
+    use_backup_front: bool | None = None,
     md_address: str | None = None,
     td_address: str | None = None,
 ) -> dict[str, str]:
@@ -65,7 +64,7 @@ def get_ctpbee_connect_info(
 
     is_live = mode == "live"
     prefix = "CTP_LIVE" if is_live else "CTP_SIM"
-    defaults = {} if is_live else _SIMNOW_DEFAULTS
+    backup = _truthy_env("CTP_USE_BACKUP_FRONT") if use_backup_front is None else use_backup_front
 
     userid_keys = (
         [f"{prefix}_USERID_ALT", f"{prefix}_USERID", "CTP_USERID"]
@@ -76,33 +75,45 @@ def get_ctpbee_connect_info(
     password = _require_env([f"{prefix}_PASSWORD", "CTP_PASSWORD"], f"CTP ({mode})")
 
     def _field(suffix: str) -> str:
-        val = os.getenv(f"{prefix}_{suffix}", "").strip() or os.getenv(f"CTP_{suffix}", "").strip()
-        if val:
-            return val
-        if suffix in defaults:
-            return defaults[suffix]
-        return _require_env([f"{prefix}_{suffix}"], f"CTP ({mode})")
+        return _require_env([f"{prefix}_{suffix}", f"CTP_{suffix}"], f"CTP ({mode})")
+
+    md_keys = (
+        [f"{prefix}_MD_ADDRESS_BACKUP", f"{prefix}_MD_ADDRESS", "CTP_MD_ADDRESS"]
+        if backup
+        else [f"{prefix}_MD_ADDRESS", "CTP_MD_ADDRESS"]
+    )
+    td_keys = (
+        [f"{prefix}_TD_ADDRESS_BACKUP", f"{prefix}_TD_ADDRESS", "CTP_TD_ADDRESS"]
+        if backup
+        else [f"{prefix}_TD_ADDRESS", "CTP_TD_ADDRESS"]
+    )
 
     return {
         "userid": userid,
         "password": password,
         "brokerid": _field("BROKER_ID"),
-        "md_address": md_address or _field("MD_ADDRESS"),
-        "td_address": td_address or _field("TD_ADDRESS"),
+        "md_address": md_address or _require_env(md_keys, f"CTP ({mode})"),
+        "td_address": td_address or _require_env(td_keys, f"CTP ({mode})"),
         "appid": _field("APPID"),
         "auth_code": _field("AUTH_CODE"),
-        "product_info": os.getenv(f"{prefix}_PRODUCT_INFO", defaults.get("PRODUCT_INFO", "client")).strip(),
+        "product_info": _field("PRODUCT_INFO"),
     }
 
 
 def get_pyctp_config(
     env: str | None = None,
     *,
+    use_backup_front: bool | None = None,
     front_quote: str | None = None,
     front_trade: str | None = None,
 ) -> dict[str, str]:
     """Return connection parameters formatted for `py_ctp`."""
-    info = get_ctpbee_connect_info(env, md_address=front_quote, td_address=front_trade)
+    info = get_ctpbee_connect_info(
+        env,
+        use_backup_front=use_backup_front,
+        md_address=front_quote,
+        td_address=front_trade,
+    )
     return {
         "front_trade": info["td_address"],
         "front_quote": info["md_address"],

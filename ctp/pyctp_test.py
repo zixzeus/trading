@@ -38,7 +38,6 @@ class TestTrade(object):
 
     def run(self):
         self.t.ReqConnect(self.front)
-        # self.t.ReqConnect('tcp://192.168.52.4:41205')
 
     def on_data(self, obj,quote):
         print(obj,quote)

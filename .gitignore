@@ -3,6 +3,9 @@
 .env.*
 !.env.example
 
+# IDE remote server / deployment configurations
+.idea/deployment.xml
+
 # Python bytecode & caches
 __pycache__/
 *.py[cod]
