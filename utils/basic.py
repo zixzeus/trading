@@ -4,8 +4,8 @@
 # Press Double Shift to search everywhere for classes, files, tool windows, actions, and settings.
 
 import pandas as pd
-# ts.set_token('fe9769b100b23f917db80c4a55c5b5fb9440dd4ede6e4d7af1073a85')
-# pro = ts.pro_api('fe9769b100b23f917db80c4a55c5b5fb9440dd4ede6e4d7af1073a85')
+# ts.set_token(os.getenv('TUSHARE_TOKEN', ''))
+# pro = ts.pro_api(os.getenv('TUSHARE_TOKEN', ''))
 # df = pro.daily(trade_date='20200325')
 # print(df)
 

@@ -1,8 +1,14 @@
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
 from ctpbee import CtpBee
 from ctpbee import CtpbeeApi
 from ctpbee.constant import *
 from ctpbee_kline import Kline
 from ctpbee.indicator.indicator import ma
+from utils.credentials import get_ctpbee_connect_info
 
 
 class DoubleMa(CtpbeeApi):
@@ -82,21 +88,7 @@ if __name__ == '__main__':
     code = {"zn2410C24000.SHFE", "zn2410.SHFE"}
     app = CtpBee('ctp', __name__).with_tools(kline)
     info = {
-        "CONNECT_INFO": {
-            "userid": "181290",
-            "password": "!1995127Zx",
-            "brokerid": "9999",
-            "md_address": "tcp://180.168.146.187:10131",
-            "td_address": "tcp://180.168.146.187:10130",
-
-            # "md_address": "tcp://180.168.146.187:10211",
-            # "td_address": "tcp://180.168.146.187:10201",
-
-            "appid": "simnow_client_test",
-            "auth_code": "0000000000000000",
-            "product_info": "test",
-
-        },
+        "CONNECT_INFO": get_ctpbee_connect_info(use_alt_userid=True),
         "XMIN": [5],
         "INSTRUMENT_INDEPEND": True,
         "INTERFACE": "ctp",

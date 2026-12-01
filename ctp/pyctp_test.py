@@ -1,7 +1,12 @@
 from py_ctp.trade import CtpTrade
 from py_ctp.quote import CtpQuote
 from py_ctp.enums import *
+import os
+import sys
 import time
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from utils.credentials import get_pyctp_config
 
 
 class TestTrade(object):
@@ -33,7 +38,6 @@ class TestTrade(object):
 
     def run(self):
         self.t.ReqConnect(self.front)
-        # self.t.ReqConnect('tcp://192.168.52.4:41205')
 
     def on_data(self, obj,quote):
         print(obj,quote)
@@ -65,27 +69,22 @@ class TestQuote(object):
 
 
 if __name__ == "__main__":
-    front_trade = 'tcp://180.168.146.187:10201'
-    front_quote = 'tcp://180.168.146.187:10211'
-    broker = '9999'
-    investor = '230529'
-    pwd = '!1995127Zx'
-    appid = 'simnow_client_test'
-    auth_code = '0000000000000000'
-    proc = 'test'
-    if investor == '':
-        investor = input('invesotr:')
-        pwd = input('password:')
-        appid = input('appid:')
-        auth_code = input('auth code:')
-        proc = input('product info:')
-    tt = TestTrade(front_trade, broker, investor, pwd, appid, auth_code, proc)
+    cfg = get_pyctp_config()
+    tt = TestTrade(
+        cfg["front_trade"],
+        cfg["broker"],
+        cfg["investor"],
+        cfg["pwd"],
+        cfg["appid"],
+        cfg["auth_code"],
+        cfg["proc"],
+    )
     tt.run()
     # time.sleep(5)
     # tt.t.ReqOrderInsert('SA501',"CZCE", DirectType.Buy, OffsetType.Open, 1450, 3)
 
     time.sleep(3)
-    qq = TestQuote(front_quote, broker, investor, pwd)
+    qq = TestQuote(cfg["front_quote"], cfg["broker"], cfg["investor"], cfg["pwd"])
     qq.run()
 
     # time.sleep(6)
