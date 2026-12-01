@@ -7,7 +7,6 @@ from unittest.mock import patch
 from utils.credentials import (
     get_ctpbee_connect_info,
     get_emquant_credentials,
-    get_pyctp_config,
     get_tushare_token,
     load_dotenv,
 )
@@ -82,11 +81,11 @@ class CredentialsTest(unittest.TestCase):
         with patch.dict(os.environ, live_env, clear=True), patch(
             "utils.credentials.load_dotenv"
         ):
-            cfg = get_pyctp_config()
-            self.assertEqual(cfg["investor"], "live_user")
-            self.assertEqual(cfg["broker"], "0001")
-            self.assertEqual(cfg["front_trade"], "tcp://127.0.0.1:20002")
-            self.assertEqual(cfg["front_quote"], "tcp://127.0.0.1:20001")
+            cfg = get_ctpbee_connect_info()
+            self.assertEqual(cfg["userid"], "live_user")
+            self.assertEqual(cfg["brokerid"], "0001")
+            self.assertEqual(cfg["td_address"], "tcp://127.0.0.1:20002")
+            self.assertEqual(cfg["md_address"], "tcp://127.0.0.1:20001")
 
     def test_dotenv_does_not_override_existing_env(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -35,7 +35,7 @@ This is a quantitative trading project focused on Chinese futures and options ma
 
 **ctp/**
 - Live trading integration with CTP (China's futures trading platform)
-- Uses ctpbee and pyctp for market connectivity
+- Uses ctpbee for market connectivity
 - Real-time strategy execution
 - K-line data processing
 
@@ -58,7 +58,7 @@ Data files follow naming pattern: `{EXCHANGE}_{YYYYMMDD}.xlsx`
 
 - **QuantLib**: Advanced financial calculations and option pricing
 - **backtrader**: Backtesting framework
-- **ctpbee/pyctp**: CTP trading platform integration
+- **ctpbee**: CTP trading platform integration
 - **akshare**: Chinese financial data provider
 - **pandas/numpy**: Data manipulation
 - **matplotlib/mplfinance**: Visualization

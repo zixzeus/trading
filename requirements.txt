@@ -4,7 +4,6 @@ ctpbee_kline
 mplfinance
 numpy
 pandas
-py_ctp
 pytz
 quantlib
 TA_Lib

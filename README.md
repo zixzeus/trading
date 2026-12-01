@@ -17,7 +17,7 @@ use the backtrader to help the quant know how the backtest their strategy
 
 ### CTP
 
-use the ctpbee and pyctp to write the strategy in CTP
+use ctpbee to write strategies in CTP
 
 ### Data
 
