@@ -12,4 +12,5 @@ scipy
 akshare
 blinker
 quantstats
-debugpy 
+debugpy
+tqsdk

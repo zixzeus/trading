@@ -7,6 +7,7 @@ from unittest.mock import patch
 from utils.credentials import (
     get_ctpbee_connect_info,
     get_emquant_credentials,
+    get_tqsdk_credentials,
     get_tushare_token,
     load_dotenv,
 )
@@ -91,7 +92,7 @@ class CredentialsTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             dotenv_file = Path(tmp) / ".env"
             dotenv_file.write_text(
-                "TUSHARE_TOKEN=from_dotenv\nEMQUANT_USERNAME='u1'\nEMQUANT_PASSWORD=\"p1\"\n",
+                "TUSHARE_TOKEN=from_dotenv\nEMQUANT_USERNAME='u1'\nEMQUANT_PASSWORD=\"p1\"\nTQ_USERNAME=tq_u\nTQ_PASSWORD=tq_p\n",
                 encoding="utf-8",
             )
             with patch.dict(
@@ -100,6 +101,7 @@ class CredentialsTest(unittest.TestCase):
                 load_dotenv(dotenv_file)
                 self.assertEqual(get_tushare_token(), "from_env")
                 self.assertEqual(get_emquant_credentials(), ("u1", "p1"))
+                self.assertEqual(get_tqsdk_credentials(), ("tq_u", "tq_p"))
 
 
 if __name__ == "__main__":

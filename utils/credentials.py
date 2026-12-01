@@ -112,3 +112,11 @@ def get_tushare_token() -> str:
     """Return Tushare API token from `TUSHARE_TOKEN`."""
     load_dotenv()
     return _require_env(["TUSHARE_TOKEN"], "Tushare")
+
+
+def get_tqsdk_credentials() -> tuple[str, str]:
+    """Return `(username, password)` for TianQin / ShinnyTech `TqAuth`."""
+    load_dotenv()
+    username = _require_env(["TQ_USERNAME"], "TqSdk (TqAuth)")
+    password = _require_env(["TQ_PASSWORD"], "TqSdk (TqAuth)")
+    return username, password
