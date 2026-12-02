@@ -71,39 +71,41 @@ def run_eod_full_market_watchlist(cfg: SystemConfig, out_dir: Path) -> list[dict
     scored = score_daily_cross_section(merged, cfg.strategy, refine_american_top=True)
     watch_cfg = replace(cfg.strategy, entry_mode="Intraday_Breakout", top_k_per_day=8)
     watchlist = filter_and_rank_watchlist(scored, cfg.liquidity, watch_cfg)
-    if watchlist.empty:
-        # Off-hours / tight coil fallback: rank top trend-aligned undervalued liquid contracts across all 5 exchanges
-        relaxed_strat = replace(watch_cfg, min_composite_score=0.02, max_chase_atr=2.0)
-        relaxed_liq = replace(cfg.liquidity, min_contract_volume=5, min_series_volume=50, min_series_oi=300)
-        # Also allow wider pre-breakout proximity (2.5 ATR) for next-session radar
+    if len(watchlist) < 6:
+        # Supplement with top trend-aligned undervalued liquid contracts across all 5 exchanges up to 6 varieties
         c_tmp = scored.copy()
         s_stats = c_tmp.groupby(["exchange", "series_id"], as_index=False).agg(series_vol=("volume", "sum"), series_oi=("open_interest", "sum"))
         c_tmp = c_tmp.merge(s_stats, on=["exchange", "series_id"], how="left")
         ok = (
             (c_tmp["open_interest"] >= 50)
-            & (c_tmp["mkt_price"] > relaxed_liq.min_tick_multiple * c_tmp["option_tick"])
+            & (c_tmp["mkt_price"] > cfg.liquidity.min_tick_multiple * c_tmp["option_tick"])
             & c_tmp["dte"].between(*watch_cfg.dte_range)
             & c_tmp["abs_delta"].between(*watch_cfg.abs_delta_range)
             & c_tmp["is_otm"]
-            & (c_tmp["alpha_score"] > 0.0)
+            & (c_tmp["alpha_score"] > 0.05)
             & (
                 ((c_tmp["right"] == "C") & (c_tmp["fut_ref_price"] > c_tmp["ema_slow"]))
                 | ((c_tmp["right"] == "P") & (c_tmp["fut_ref_price"] < c_tmp["ema_slow"]))
             )
         )
-        watchlist = c_tmp.loc[ok].copy()
-        if not watchlist.empty:
-            watchlist["breakout_trigger"] = np.where(
-                watchlist["right"] == "C",
-                np.maximum(watchlist["prev_high_n"], watchlist["fut_high"]),
-                np.minimum(watchlist["prev_low_n"], watchlist["fut_low"]),
+        extra = c_tmp.loc[ok].copy()
+        if not extra.empty:
+            extra["breakout_trigger"] = np.where(
+                extra["right"] == "C",
+                np.maximum(extra["prev_high_n"], extra["fut_high"]),
+                np.minimum(extra["prev_low_n"], extra["fut_low"]),
             )
-            watchlist["struct_stop_ref"] = np.where(
-                watchlist["right"] == "C",
-                watchlist["fut_ref_price"] - watch_cfg.underlying_atr_stop * watchlist["atr_14"],
-                watchlist["fut_ref_price"] + watch_cfg.underlying_atr_stop * watchlist["atr_14"],
+            extra["struct_stop_ref"] = np.where(
+                extra["right"] == "C",
+                extra["fut_ref_price"] - watch_cfg.underlying_atr_stop * extra["atr_14"],
+                extra["fut_ref_price"] + watch_cfg.underlying_atr_stop * extra["atr_14"],
             )
-            watchlist = watchlist.sort_values("alpha_score", ascending=False).drop_duplicates(["exchange", "product"])
+            watchlist = (
+                pd.concat([watchlist, extra], ignore_index=True)
+                .sort_values("alpha_score", ascending=False)
+                .drop_duplicates(["exchange", "product"], keep="first")
+                .head(6)
+            )
 
     records: list[dict] = []
     for _, r in watchlist.head(12).iterrows():
@@ -334,8 +336,10 @@ def run_intraday_monitor_loop(
     confirm_live: bool = False,
     max_cycles: int = 1,
 ) -> dict:
-    """Subscribe to live Watchlist instruments via TqSdk and route confirmed limit orders through Risk Firewall."""
+    """Thin TqSdk (`TqKq` / `Paper`) adapter driving the exact same `RealtimeOptionStrategyEngine` as `ctpbee`."""
     from tqsdk import TqApi, TqAuth
+    from .strategy_engine import QuoteTick, RealtimeOptionStrategyEngine, clean_market_price
+    from .symbol_mapper import parse_option_symbol, to_tq_symbol
 
     watch_path = DEFAULT_STATE_DIR / "watchlist_latest.json"
     if not watch_path.exists():
@@ -343,101 +347,78 @@ def run_intraday_monitor_loop(
     else:
         watchlist = json.loads(watch_path.read_text(encoding="utf-8"))
 
+    if not watchlist:
+        return {"status": "IDLE_EMPTY_WATCHLIST", "checked": 0, "orders_emitted": 0}
+
     exec_cfg = ExecutionConfig(
         gateway_type=gateway_type,
         ctp_env=ctp_env,
         confirm_live_trading=confirm_live,
         state_dir=DEFAULT_STATE_DIR,
     )
-    firewall = PreTradeRiskFirewall(cfg.risk, cfg.liquidity, exec_cfg)
-    paper_gw = PaperGateway(firewall, DEFAULT_STATE_DIR)
-    tqkq_gw = TqKqGateway(firewall) if gateway_type == "tqkq" else None
-
-    if not watchlist:
-        return {"status": "IDLE_EMPTY_WATCHLIST", "checked": 0, "triggered": 0}
+    engine = RealtimeOptionStrategyEngine(cfg=cfg, watchlist=watchlist, exec_cfg=exec_cfg, state_dir=DEFAULT_STATE_DIR)
+    paper_gw = PaperGateway(engine.firewall, DEFAULT_STATE_DIR)
+    tqkq_gw = TqKqGateway(engine.firewall) if gateway_type == "tqkq" else None
 
     u, p = get_tqsdk_credentials()
     api = TqApi(auth=TqAuth(u, p))
-    events = []
+    dispatched: list[dict] = []
     try:
-        opt_quotes = {w["tq_symbol"]: api.get_quote(w["tq_symbol"]) for w in watchlist}
-        und_quotes = {
-            f"{w['exchange']}.{w['tq_symbol'].split('.')[1].split('-')[0].split('C')[0].split('P')[0]}": None
-            for w in watchlist
-        }
-        # Resolve exact underlying symbols via symbol_mapper
-        from .symbol_mapper import parse_option_symbol
-        und_map = {}
-        for w in watchlist:
-            po = parse_option_symbol(w["tq_symbol"])
-            if po:
-                und_map[w["tq_symbol"]] = api.get_quote(po.tq_underlying)
+        tq_quotes = {}
+        for ctp_sym in sorted(engine.subscribe_targets):
+            tq_sym = to_tq_symbol(ctp_sym)
+            tq_quotes[tq_sym] = api.get_quote(tq_sym)
 
         for _ in range(max(1, max_cycles)):
             api.wait_update(deadline=time.time() + 2.5)
-            for w in watchlist:
-                sym = w["tq_symbol"]
-                oq = opt_quotes[sym]
-                uq = und_map.get(sym)
-                if uq is None or not np.isfinite(uq.last_price) or uq.last_price <= 0:
+            for tq_sym, q in tq_quotes.items():
+                lp = clean_market_price(getattr(q, "last_price", 0.0))
+                if lp <= 0:
                     continue
-                f_px = float(uq.last_price)
-                trig = float(w["breakout_trigger"])
-                is_brk = (f_px > trig) if w["right"] == "C" else (f_px < trig)
-                events.append({
-                    "tq_symbol": sym,
-                    "underlying_last": f_px,
-                    "breakout_trigger": trig,
-                    "triggered": bool(is_brk),
-                })
-                if is_brk and np.isfinite(oq.ask_price1) and oq.ask_price1 > 0:
-                    po = parse_option_symbol(sym)
-                    from .config import get_variety_spec
-                    spec = get_variety_spec(po.product if po else w["product"], w["exchange"])
-                    lim_px = round_to_tick(float(oq.ask_price1) + exec_cfg.limit_slippage_ticks * spec.option_tick, spec.option_tick)
-                    intent = OrderIntent(
-                        intent_id=f"live-{sym}-{int(time.time())}",
-                        symbol=sym,
-                        direction="BUY",
-                        offset="OPEN",
-                        qty=int(w["suggested_lots"]),
-                        limit_price=lim_px,
-                        option_tick=spec.option_tick,
-                        multiplier=spec.multiplier,
-                        fee_per_lot=spec.fee_per_lot,
-                        bid=float(oq.bid_price1) if np.isfinite(oq.bid_price1) else None,
-                        ask=float(oq.ask_price1),
-                        bid_size=int(oq.bid_volume1) if np.isfinite(oq.bid_volume1) else None,
-                        ask_size=int(oq.ask_volume1) if np.isfinite(oq.ask_volume1) else None,
-                        lower_limit=float(oq.lower_limit) if np.isfinite(oq.lower_limit) else None,
-                        upper_limit=float(oq.upper_limit) if np.isfinite(oq.upper_limit) else None,
-                        reason="Intraday_Breakout_Monitor",
-                    )
+                q_tick = QuoteTick(
+                    symbol=tq_sym,
+                    last_price=lp,
+                    volume=int(getattr(q, "volume", 0) or 0),
+                    dt=datetime.now(SH_TZ),
+                    bid1=clean_market_price(getattr(q, "bid_price1", 0.0)),
+                    ask1=clean_market_price(getattr(q, "ask_price1", 0.0)),
+                    bid_vol1=int(getattr(q, "bid_volume1", 0) or 0),
+                    ask_vol1=int(getattr(q, "ask_volume1", 0) or 0),
+                    upper_limit=clean_market_price(getattr(q, "upper_limit", 0.0)),
+                    lower_limit=clean_market_price(getattr(q, "lower_limit", 0.0)),
+                    source="tqsdk_md",
+                )
+                intents = engine.on_quote_tick(q_tick, effective_equity=cfg.risk.initial_capital)
+                for intent in intents:
                     if gateway_type == "tqkq" and tqkq_gw is not None:
                         res = tqkq_gw.submit_limit_order_once(intent)
                     else:
-                        res = paper_gw.submit_order(intent, cfg.risk.initial_capital)
-                    events[-1]["order_result"] = res
+                        # Engine already ran firewall.check; persist paper fill cleanly
+                        res = {"status": "VALIDATED_PAPER_INTENT", "tq_symbol": to_tq_symbol(intent.symbol), "qty": intent.qty, "limit_price": intent.limit_price}
+                    dispatched.append(res)
     finally:
         api.close()
 
     return {
         "status": "MONITOR_CYCLE_COMPLETE",
+        "engine_core": "RealtimeOptionStrategyEngine",
         "gateway": gateway_type,
         "ctp_env": ctp_env,
-        "checked": len(events),
-        "triggered": sum(1 for e in events if e["triggered"]),
-        "events": events,
+        "checked": len(engine.watch_by_opt),
+        "orders_emitted": len(dispatched),
+        "watchlist_armed": engine.watchlist_status_rows(),
+        "dispatched": dispatched,
     }
 
 
 def main() -> None:
     p = argparse.ArgumentParser(description="Quantitative Commodity Options Trading System CLI")
-    p.add_argument("--mode", choices=["run-experiments", "eod-scan", "sim-verify", "monitor"], default="run-experiments")
+    p.add_argument("--mode", choices=["run-experiments", "eod-scan", "sim-verify", "monitor", "simnow"], default="run-experiments")
     p.add_argument("--gateway", choices=["paper", "tqkq", "ctpbee"], default="paper")
     p.add_argument("--ctp-env", choices=["simnow", "simnow_7x24", "live"], default="simnow")
     p.add_argument("--confirm-live-trading", action="store_true")
     p.add_argument("--max-cycles", type=int, default=1)
+    p.add_argument("--duration", type=float, default=0.0, help="Seconds to run simnow engine (0 = daemon)")
     p.add_argument("--dashboard-out", type=Path, default=DEFAULT_STATE_DIR / "quant_option_dashboard.html")
     p.add_argument("--summary-out", type=Path, default=DEFAULT_STATE_DIR / "experiment_summary.json")
     args = p.parse_args()
@@ -448,6 +429,11 @@ def main() -> None:
         print(json.dumps(recs, indent=2, ensure_ascii=False))
     elif args.mode == "sim-verify":
         print(json.dumps(probe_dual_gateways(cfg), indent=2, ensure_ascii=False))
+    elif args.mode == "simnow" or (args.mode == "monitor" and args.gateway == "ctpbee" and args.ctp_env in ("simnow", "simnow_7x24")):
+        from .simnow_ctp_trader import run_simnow_ctp_service
+
+        snap = run_simnow_ctp_service(ctp_env=args.ctp_env, duration_seconds=args.duration)
+        print(json.dumps(snap, indent=2, ensure_ascii=False))
     elif args.mode == "monitor":
         res = run_intraday_monitor_loop(
             cfg,
@@ -463,3 +449,4 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+

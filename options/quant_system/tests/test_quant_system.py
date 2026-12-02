@@ -208,7 +208,114 @@ class TestQuantOptionSystem(unittest.TestCase):
         self.assertEqual(len(watch), 1)
         self.assertAlmostEqual(float(watch.iloc[0]["breakout_trigger"]), 1752.0)
 
+    def test_simnow_only_interlock_and_live_15m_aggregator(self) -> None:
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+        from options.quant_system.simnow_ctp_trader import (
+            Live15mBarAggregator,
+            canonicalize_ctpbee_symbol,
+            verify_simnow_only_interlock,
+        )
+
+        # Must unconditionally block live env or non-9999 broker!
+        with self.assertRaises(RuntimeError):
+            verify_simnow_only_interlock("live", {"brokerid": "9999"})
+        with self.assertRaises(RuntimeError):
+            verify_simnow_only_interlock("simnow", {"brokerid": "7090"})
+        verify_simnow_only_interlock("simnow", {"brokerid": "9999"})
+
+        # Early ctpbee `.ctp` local_symbol normalization across all 5 exchanges
+        self.assertEqual(canonicalize_ctpbee_symbol("al2701P20600.ctp"), "al2701P20600.SHFE")
+        self.assertEqual(canonicalize_ctpbee_symbol("ss2701.ctp"), "ss2701.SHFE")
+        self.assertEqual(canonicalize_ctpbee_symbol("SA701C1500.ctp"), "SA701C1500.CZCE")
+        self.assertEqual(canonicalize_ctpbee_symbol("m2701-C-2800.ctp"), "m2701-C-2800.DCE")
+        self.assertEqual(canonicalize_ctpbee_symbol("lc2701-P-75000.ctp"), "lc2701-P-75000.GFEX")
+        self.assertEqual(canonicalize_ctpbee_symbol("sc2701P550.ctp"), "sc2701P550.INE")
+
+        tz = ZoneInfo("Asia/Shanghai")
+        agg = Live15mBarAggregator(initial_mean_vol=400.0)
+        # CTP DBL_MAX (~1.79e308) must be rejected cleanly
+        self.assertIsNone(agg.on_tick(1.7976931348623157e308, 1000, datetime(2026, 12, 2, 10, 1, 0, tzinfo=tz)))
+        self.assertIsNone(agg.on_tick(21200.0, 1000, datetime(2026, 12, 2, 10, 2, 0, tzinfo=tz)))
+        self.assertIsNone(agg.on_tick(21240.0, 1350, datetime(2026, 12, 2, 10, 14, 50, tzinfo=tz)))
+        closed = agg.on_tick(21235.0, 1410, datetime(2026, 12, 2, 10, 30, 2, tzinfo=tz))
+        self.assertIsNotNone(closed)
+        assert closed is not None
+        self.assertEqual(closed["bar_dt"], "2026-12-02 10:00:00")
+        self.assertAlmostEqual(closed["open"], 21200.0)
+        self.assertAlmostEqual(closed["high"], 21240.0)
+        self.assertEqual(closed["volume"], 350)
+
+    def test_platform_agnostic_engine_identical_on_tqsdk_and_ctpbee(self) -> None:
+        from datetime import datetime
+        from pathlib import Path
+        from zoneinfo import ZoneInfo
+        from options.quant_system.config import SystemConfig
+        from options.quant_system.strategy_engine import FillEvent, QuoteTick, RealtimeOptionStrategyEngine
+
+        # Verify zero tqsdk/ctpbee imports inside strategy_engine.py
+        src = Path(__file__).resolve().parents[1].joinpath("strategy_engine.py").read_text(encoding="utf-8")
+        self.assertNotIn("import tqsdk", src)
+        self.assertNotIn("from tqsdk", src)
+        self.assertNotIn("import ctpbee", src)
+        self.assertNotIn("from ctpbee", src)
+
+        watchlist = [{
+            "tq_symbol": "SHFE.ss2701C14200",
+            "exchange": "SHFE",
+            "product": "SS",
+            "right": "C",
+            "breakout_trigger": 13910.0,
+            "struct_stop_ref": 13535.5,
+            "suggested_lots": 6,
+            "expiry_date": "2026-12-25",
+            "iv": 0.16,
+            "alpha_score": 0.25,
+        }]
+        prewarm = {"bars": {"ss2701.SHFE": {"mean_vol": 400.0, "orb_high": 13920.0, "orb_low": 13850.0}}}
+        cfg = SystemConfig()
+        eng_tq = RealtimeOptionStrategyEngine(cfg, watchlist, prewarm_stats=prewarm, persist_positions=False)
+        eng_ctp = RealtimeOptionStrategyEngine(cfg, watchlist, prewarm_stats=prewarm, persist_positions=False)
+
+        tz = ZoneInfo("Asia/Shanghai")
+        t1 = datetime(2026, 12, 2, 10, 31, 0, tzinfo=tz)
+        t2 = datetime(2026, 12, 2, 10, 44, 50, tzinfo=tz)
+        t3 = datetime(2026, 12, 2, 10, 45, 2, tzinfo=tz)
+
+        # Feed TqSdk symbols to eng_tq and ctpbee (.ctp / .SHFE) symbols to eng_ctp
+        eng_tq.on_quote_tick(QuoteTick("SHFE.ss2701C14200", 108.0, 600, t1, bid1=107.0, ask1=110.0, bid_vol1=5, ask_vol1=8), 300000.0)
+        eng_ctp.on_quote_tick(QuoteTick("ss2701C14200.ctp", 108.0, 600, t1, bid1=107.0, ask1=110.0, bid_vol1=5, ask_vol1=8), 300000.0)
+
+        eng_tq.on_quote_tick(QuoteTick("SHFE.ss2701", 13915.0, 10000, t1), 300000.0)
+        eng_ctp.on_quote_tick(QuoteTick("ss2701.ctp", 13915.0, 10000, t1), 300000.0)
+
+        eng_tq.on_quote_tick(QuoteTick("SHFE.ss2701", 13955.0, 10620, t2), 300000.0)
+        eng_ctp.on_quote_tick(QuoteTick("ss2701.SHFE", 13955.0, 10620, t2), 300000.0)
+
+        # Roll over 15m bar boundary -> both engines MUST emit identical BUY OPEN OrderIntent!
+        out_tq = eng_tq.on_quote_tick(QuoteTick("SHFE.ss2701", 13960.0, 10650, t3), 300000.0)
+        out_ctp = eng_ctp.on_quote_tick(QuoteTick("ss2701.ctp", 13960.0, 10650, t3), 300000.0)
+
+        self.assertEqual(len(out_tq), 1)
+        self.assertEqual(len(out_ctp), 1)
+        self.assertEqual(out_tq[0].symbol, out_ctp[0].symbol)
+        self.assertEqual(out_tq[0].qty, out_ctp[0].qty)
+        self.assertAlmostEqual(out_tq[0].limit_price, out_ctp[0].limit_price)
+
+        # Record fill and test identical +100% TP1 exit across both platforms
+        eng_tq.on_fill(FillEvent("SHFE.ss2701C14200", "BUY", "OPEN", out_tq[0].limit_price, out_tq[0].qty, dt=t3))
+        eng_ctp.on_fill(FillEvent("ss2701C14200.ctp", "BUY", "OPEN", out_ctp[0].limit_price, out_ctp[0].qty, dt=t3))
+
+        ex_tq = eng_tq.on_quote_tick(QuoteTick("SHFE.ss2701C14200", 230.0, 900, t3, bid1=228.0, ask1=232.0), 300000.0)
+        ex_ctp = eng_ctp.on_quote_tick(QuoteTick("ss2701C14200.SHFE", 230.0, 900, t3, bid1=228.0, ask1=232.0), 300000.0)
+        self.assertEqual(len(ex_tq), 1)
+        self.assertEqual(len(ex_ctp), 1)
+        self.assertEqual(ex_tq[0].offset, "CLOSETODAY")
+        self.assertEqual(ex_tq[0].qty, ex_ctp[0].qty)
+        self.assertAlmostEqual(ex_tq[0].limit_price, ex_ctp[0].limit_price)
+
 
 if __name__ == "__main__":
     unittest.main()
+
 
