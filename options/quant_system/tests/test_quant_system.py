@@ -314,6 +314,17 @@ class TestQuantOptionSystem(unittest.TestCase):
         self.assertEqual(ex_tq[0].qty, ex_ctp[0].qty)
         self.assertAlmostEqual(ex_tq[0].limit_price, ex_ctp[0].limit_price)
 
+        # Verify broker-position auto-rehydration across scheduled session restarts
+        eng_stateless = RealtimeOptionStrategyEngine(cfg, watchlist=[], persist_positions=False)
+        eng_stateless.sync_broker_long_position("al2701P20600.ctp", total_vol=4, yd_vol=4, avg_price=140.0)
+        self.assertIn("al2701P20600.SHFE", eng_stateless.managed_positions)
+        rehyd_ex = eng_stateless.on_quote_tick(
+            QuoteTick("al2701P20600.SHFE", 295.0, 500, t3, bid1=292.0, ask1=296.0), 300000.0
+        )
+        self.assertEqual(len(rehyd_ex), 1)
+        self.assertEqual(rehyd_ex[0].offset, "CLOSE")
+        self.assertEqual(rehyd_ex[0].qty, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

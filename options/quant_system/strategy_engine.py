@@ -216,11 +216,66 @@ class RealtimeOptionStrategyEngine:
         self._intent_seq += 1
         return f"{prefix}-{sym}-{int(time.time())}-{self._intent_seq}"
 
-    def sync_broker_long_position(self, raw_symbol: str, total_vol: int, yd_vol: int = 0) -> None:
+    def sync_broker_long_position(
+        self,
+        raw_symbol: str,
+        total_vol: int,
+        yd_vol: int = 0,
+        avg_price: float = 0.0,
+    ) -> None:
         sym = canonicalize_instrument_symbol(raw_symbol)
         if total_vol > 0:
             self.yd_long_positions[sym] = max(0, int(yd_vol))
             self.subscribe_targets.add(sym)
+            po = parse_option_symbol(sym)
+            if po:
+                self.subscribe_targets.add(po.ctpbee_underlying)
+                if sym not in self.managed_positions and avg_price > 0:
+                    spec = get_variety_spec(po.product, po.exchange)
+                    opt_q = self.latest_ticks.get(sym, {})
+                    ref_mkt = float(opt_q.get("last_price") or 0.0)
+                    unit_px = avg_price
+                    if spec.multiplier > 1 and ref_mkt > 0 and avg_price > ref_mkt * spec.multiplier * 0.4:
+                        unit_px = avg_price / spec.multiplier
+                    w = self.watch_by_opt.get(sym, {})
+                    f_px = float(
+                        self.latest_ticks.get(po.ctpbee_underlying, {}).get("last_price")
+                        or w.get("breakout_trigger")
+                        or po.strike
+                    )
+                    stop_ref = float(w.get("struct_stop_ref") or (f_px * (0.97 if po.right == "C" else 1.03)))
+                    atr_v = max(abs(f_px - stop_ref) / max(self.cfg.strategy.underlying_atr_stop, 1.0), spec.future_tick * 10)
+                    now_sh = datetime.now(SH_TZ)
+                    self.managed_positions[sym] = OptionPosition(
+                        position_id=int(now_sh.timestamp()),
+                        exchange=po.exchange,
+                        product=po.product.upper(),
+                        underlying_contract=po.underlying_contract,
+                        series_id=po.series_id,
+                        contract=po.native_contract,
+                        tq_symbol=po.tq_symbol,
+                        right=po.right,
+                        strike=po.strike,
+                        expiry_date=str(w.get("expiry_date") or "2026-12-25"),
+                        multiplier=spec.multiplier,
+                        option_tick=spec.option_tick,
+                        fee_per_lot=spec.fee_per_lot,
+                        entry_date=now_sh.strftime("%Y-%m-%d"),
+                        entry_bar_dt=now_sh.strftime("%Y-%m-%d %H:%M:%S"),
+                        qty=int(total_vol),
+                        initial_qty=int(total_vol),
+                        reserved_qty=max(1, int(round(total_vol * 0.5))),
+                        avg_entry_price=unit_px,
+                        total_cost_rmb=unit_px * spec.multiplier * int(total_vol),
+                        cum_fees_rmb=spec.fee_per_lot * int(total_vol),
+                        entry_fut_price=f_px,
+                        best_fut_price=f_px,
+                        entry_atr=atr_v,
+                        struct_stop=stop_ref,
+                        entry_iv=float(w.get("iv") or 0.0),
+                        entry_alpha_score=float(w.get("alpha_score") or 0.0),
+                        peak_opt_price=max(unit_px, ref_mkt),
+                    )
         else:
             self.yd_long_positions.pop(sym, None)
 
