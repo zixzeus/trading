@@ -238,15 +238,20 @@ class SimNowOptionStrategyExt(CtpbeeApi):
         vol = int(getattr(position, "volume", 0) or 0)
         yd_vol = int(getattr(position, "yd_volume", 0) or 0)
         sym = canonicalize_ctpbee_symbol(str(position.local_symbol))
+        avg_px = clean_market_price(getattr(position, "open_price", 0.0)) or clean_market_price(getattr(position, "price", 0.0))
         if "LONG" in str(position.direction).upper():
-            self.engine.sync_broker_long_position(sym, vol, yd_vol)
+            self.engine.sync_broker_long_position(sym, vol, yd_vol, avg_price=avg_px)
             if vol > 0:
                 self.broker_positions[sym] = {
                     "local_symbol": sym,
                     "volume": vol,
                     "yd_volume": yd_vol,
-                    "price": clean_market_price(getattr(position, "price", 0.0)),
+                    "price": avg_px,
                 }
+                for target_sym in list(self.subscribe_targets):
+                    if self.inited and target_sym not in self.subscribed_symbols:
+                        self.action.subscribe(target_sym)
+                        self.subscribed_symbols.add(target_sym)
             else:
                 self.broker_positions.pop(sym, None)
 
