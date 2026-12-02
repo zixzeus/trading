@@ -73,13 +73,17 @@ class ParsedOption:
         return f"{self.underlying_contract}.{self.exchange}"
 
 
+_PLACEHOLDER_EXCHANGES = {"CTP", "CTPBEE"}
+
+
 def _infer_exchange(product: str, explicit_ex: str = "") -> str:
     if explicit_ex:
         ex = explicit_ex.upper()
-        if ex == "SHFE_INE":
-            spec = COMMODITY_SPECS.get(product.upper())
-            return spec.exchange if spec else "SHFE"
-        return ex
+        if ex not in _PLACEHOLDER_EXCHANGES:
+            if ex == "SHFE_INE":
+                spec = COMMODITY_SPECS.get(product.upper())
+                return spec.exchange if spec else "SHFE"
+            return ex
     spec = COMMODITY_SPECS.get(product.upper())
     if spec:
         return spec.exchange

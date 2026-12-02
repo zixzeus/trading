@@ -40,6 +40,8 @@ _RAW_SPECS = [
     VarietySpec("SHFE", "ao", "氧化铝", "有色", 20.0, 0.5, 1.0, 1.5),
     VarietySpec("SHFE", "ad", "铸造铝合金", "有色", 10.0, 1.0, 5.0, 1.5),
     VarietySpec("SHFE", "rb", "螺纹钢", "黑色", 10.0, 0.5, 1.0, 1.0),
+    VarietySpec("SHFE", "hc", "热轧卷板", "黑色", 10.0, 0.5, 1.0, 1.0),
+    VarietySpec("SHFE", "ss", "不锈钢", "有色", 5.0, 1.0, 5.0, 1.5),
     VarietySpec("SHFE", "ru", "天然橡胶", "能化", 10.0, 1.0, 5.0, 1.5),
     VarietySpec("SHFE", "br", "丁二烯橡胶", "能化", 5.0, 1.0, 5.0, 1.5),
     VarietySpec("SHFE", "bu", "沥青", "能化", 10.0, 0.5, 1.0, 1.5),
