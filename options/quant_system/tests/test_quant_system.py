@@ -197,7 +197,7 @@ class TestQuantOptionSystem(unittest.TestCase):
             "contract": "SA409P1700", "underlying_contract": "SA409", "right": "P", "strike": 1700.0,
             "mkt_price": 24.0, "option_tick": 0.5, "multiplier": 20.0, "fee_per_lot": 1.5,
             "volume": 800, "open_interest": 2500, "series_vol": 15000, "series_oi": 45000,
-            "dte": 28, "abs_delta": 0.28, "is_otm": True,
+            "dte": 28, "abs_delta": 0.42, "is_otm": True,
             "fut_ref_price": 1760.0, "fut_open": 1780.0, "fut_high": 1785.0, "fut_low": 1752.0,
             "high": 28.0, "low": 18.5,  # Option high/low is ~20 RMB; trigger MUST be ~1750, never 18.5!
             "atr_14": 35.0, "ema_fast": 1775.0, "ema_slow": 1810.0,
@@ -324,6 +324,59 @@ class TestQuantOptionSystem(unittest.TestCase):
         self.assertEqual(len(rehyd_ex), 1)
         self.assertEqual(rehyd_ex[0].offset, "CLOSE")
         self.assertEqual(rehyd_ex[0].qty, 2)
+
+    def test_akshare_fundamental_causal_asof_and_directional_symmetry(self) -> None:
+        from options.quant_system.fundamental_factors import (
+            attach_causal_fundamental_features,
+            compute_fundamental_resonance_scores,
+            inspect_akshare_capabilities,
+        )
+
+        caps = inspect_akshare_capabilities()
+        self.assertTrue(caps["installed"])
+        self.assertTrue(caps["has_builtin_search"])
+        self.assertTrue(caps["has_interface_info"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            lake_tmp = Path(tmp)
+            # Synthetic warehouse receipts: destocking up to Day 25, then sudden spike on Day 26 ("future shock")
+            dates = pd.date_range("2025-02-03", periods=28, freq="B").strftime("%Y-%m-%d").tolist()
+            inv_df = pd.DataFrame({
+                "product": ["SA"] * len(dates),
+                "report_date": dates,
+                "inv_level": [50000 - i * 1000 if i < 25 else 500000 for i in range(len(dates))],
+            })
+            inv_df.to_parquet(lake_tmp / "akshare_inventory_1d.parquet", index=False)
+
+            fut_rows = []
+            for d in dates:
+                # Backwardated curve: near SA505 @ 1550 > deferred SA509 @ 1480
+                fut_rows.append({"trade_date": d, "exchange": "CZCE", "product": "SA", "underlying_contract": "SA505", "close": 1550.0, "settlement": 1550.0, "volume": 50000, "open_interest": 120000})
+                fut_rows.append({"trade_date": d, "exchange": "CZCE", "product": "SA", "underlying_contract": "SA509", "close": 1480.0, "settlement": 1480.0, "volume": 30000, "open_interest": 90000})
+            fut_df = pd.DataFrame(fut_rows)
+
+            enr_a = attach_causal_fundamental_features(fut_df, lake_dir=lake_tmp, use_akshare_network=False)
+            # Mutate future inventory shock on Day 26+ -> Day <= 24 features MUST be bit-for-bit identical!
+            inv_df2 = inv_df.copy()
+            inv_df2.loc[25:, "inv_level"] = 10.0
+            inv_df2.to_parquet(lake_tmp / "akshare_inventory_1d.parquet", index=False)
+            enr_b = attach_causal_fundamental_features(fut_df, lake_dir=lake_tmp, use_akshare_network=False)
+
+            cutoff = dates[24]
+            np.testing.assert_allclose(
+                enr_a.loc[enr_a["trade_date"] <= cutoff, "inv_chg_20d"].to_numpy(),
+                enr_b.loc[enr_b["trade_date"] <= cutoff, "inv_chg_20d"].to_numpy(),
+                atol=1e-12,
+            )
+
+            # Backwardation + destocking + rising OI must boost Call (M4 > M3) and veto/penalize Put (M4 < M3)!
+            sample = pd.DataFrame([
+                {"right": "C", "score_M3_DualResonance": 0.40, "inv_level": 30000.0, "inv_chg_20d": -0.25, "inv_zscore_60d": -1.5, "carry_ann": 0.14, "oi_chg_5d": 0.10},
+                {"right": "P", "score_M3_DualResonance": 0.40, "inv_level": 30000.0, "inv_chg_20d": -0.25, "inv_zscore_60d": -1.5, "carry_ann": 0.14, "oi_chg_5d": 0.10},
+            ])
+            scored = compute_fundamental_resonance_scores(sample, StrategyConfig())
+            self.assertGreater(float(scored.iloc[0]["score_M4_TripleResonance"]), 0.40)
+            self.assertEqual(float(scored.iloc[1]["score_M4_TripleResonance"]), -1.0)
 
 
 if __name__ == "__main__":

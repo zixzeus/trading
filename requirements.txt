@@ -9,7 +9,7 @@ quantlib
 TA_Lib
 matplotlib
 scipy
-akshare
+akshare>=1.20.73
 blinker
 quantstats
 debugpy

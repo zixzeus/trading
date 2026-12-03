@@ -131,13 +131,13 @@ class LiquidityConfig:
 @dataclass(frozen=True)
 class StrategyConfig:
     """Valuation, DTE x Delta selection bucket, entry resonance, scaling, and exit settings."""
-    valuation_model: str = "M3_DualResonance"  # M0_Legacy | M1_SmileOnly | M2_VRPConeOnly | M3_DualResonance
+    valuation_model: str = "M3_DualResonance"  # M0_Legacy | M1_SmileOnly | M2_VRPConeOnly | M3_DualResonance | M4_TripleResonance
     risk_free_rate: float = 0.02
     # Layer 1: Time-series VRP / Volatility Cone parameters
     rv_window: int = 20
     cone_lookback: int = 120
     max_iv_rank: float = 0.80          # Reject extremely expensive overall IV chains
-    max_vrp_ratio: float = 1.25        # IV_ATM / RV_20 ceiling for M2 / M3
+    max_vrp_ratio: float = 1.25        # IV_ATM / RV_20 ceiling for M2 / M3 / M4
     # Layer 2: Cross-sectional smile & convexity parameters
     min_smile_peers: int = 6
     max_smile_peers: int = 12
@@ -145,10 +145,13 @@ class StrategyConfig:
     min_composite_score: float = 0.18
     top_k_per_day: int = 3             # Max new positions opened per day across whole market
     one_per_underlying: bool = True
-    # Contract DTE x |Delta| bucket
+    # Layer 3 (AKShare >= 1.20.73): Physical Inventory + Term-Structure Carry + OI Flow Resonance
+    fundamental_weight: float = 0.22       # Directional fundamental resonance tilt on alpha_score
+    fundamental_veto_floor: float = -0.25  # Block trades fighting extreme carry + inventory + OI headwinds
+    # Contract DTE x |Delta| bucket (2025-2026 empirically validated Near-ATM sweet spot)
     dte_range: Tuple[int, int] = (15, 45)
-    abs_delta_range: Tuple[float, float] = (0.20, 0.38)
-    otm_only: bool = True
+    abs_delta_range: Tuple[float, float] = (0.35, 0.55)
+    otm_only: bool = False
     # Entry timing cadence
     entry_mode: str = "Intraday_Breakout"  # EOD_NextOpen | Intraday_Breakout
     trend_ema_fast: int = 10
@@ -157,7 +160,7 @@ class StrategyConfig:
     min_volume_ratio: float = 1.3      # Underlying volume confirmation ratio
     max_chase_atr: float = 1.2         # Do not chase extended breakouts
     # Position scaling mode
-    scaling_mode: str = "S2_ProfitPyramid"  # S0_SingleShot | S1_SplitConfirm | S2_ProfitPyramid | S3_ProfitRoll
+    scaling_mode: str = "S0_SingleShot"  # S0_SingleShot | S1_SplitConfirm | S2_ProfitPyramid | S3_ProfitRoll
     pyramid_profit_trigger: float = 0.40    # +40% unrealized gain required for S2 add-on
     pyramid_fraction: float = 0.50          # Add 50% of initial size on S2
     roll_profit_trigger: float = 1.00       # +100% double required for S3 roll
@@ -169,7 +172,7 @@ class StrategyConfig:
     dte_exit_floor: int = 3            # Force close when <= 3 trading days to expiry
     underlying_atr_stop: float = 1.8   # Underlying structure stop distance in ATRs
     max_option_drawdown_stop: float = 0.50  # Catastrophic thesis-invalidation option loss cap (-50%)
-    time_stop_days: int = 5            # Stagnation time-stop check day
+    time_stop_days: int = 8            # Stagnation time-stop check day (8d avoids 5d pullback trough)
     time_stop_min_peak_roi: float = 0.15    # Must have achieved >= +15% peak ROI within time_stop_days
     iv_harvest_rank: float = 0.85      # Harvest Vega when IV_Rank spikes >= 85%
     iv_harvest_excess: float = 0.03    # And IV exceeds smooth smile by >= +3 vol points
