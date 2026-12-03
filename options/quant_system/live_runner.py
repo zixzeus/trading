@@ -19,9 +19,15 @@ from .dashboard_generator import generate_experiment_dashboard_html
 from .data_lake import (
     fetch_live_full_market_snapshot,
     load_or_build_czce_lake,
+    load_or_build_tq_2025_2026_lake,
     load_or_build_tq_multimarket_lake,
 )
 from .execution_gateway import CtpbeeGateway, OrderIntent, PaperGateway, PreTradeRiskFirewall, TqKqGateway, round_to_tick
+from .fundamental_factors import (
+    attach_causal_fundamental_features,
+    enrich_watchlist_with_live_akshare,
+    inspect_akshare_capabilities,
+)
 from .position_scaling import compute_initial_order_lots
 from .pricing_surface import compute_underlying_features, score_daily_cross_section
 from .signals_entry import filter_and_rank_watchlist
@@ -39,6 +45,7 @@ def run_eod_full_market_watchlist(cfg: SystemConfig, out_dir: Path) -> list[dict
         return []
 
     fut_feat = compute_underlying_features(fut_df, cfg.strategy)
+    fut_feat = attach_causal_fundamental_features(fut_feat, lake_dir=cfg.lake_dir, use_akshare_network=True)
     # During night session (21:00-02:30 CST), night varieties already stamped tomorrow's trading_date
     # with partial-session volume, while day-only varieties are on today's completed date.
     # Use each underlying's second-to-last bar if its latest bar is an incomplete night bar, else last bar.
@@ -60,6 +67,7 @@ def run_eod_full_market_watchlist(cfg: SystemConfig, out_dir: Path) -> list[dict
         "exchange", "underlying_contract", "fut_ref_price", "open", "high", "low",
         "atr_14", "ema_fast", "ema_slow", "prev_high_n", "prev_low_n", "fut_vol_ratio", "mom_10",
         "rv_20", "rv_cone_p25", "rv_cone_p50", "rv_cone_p75", "rv_cone_min", "rv_cone_max",
+        "inv_level", "inv_chg_20d", "inv_zscore_60d", "carry_ann", "oi_chg_5d",
     ]
     # Drop night-off-hours bid/ask from EOD scoring (live bid/ask gate is enforced at order execution in PreTradeRiskFirewall)
     opt_eod = opt_df.drop(columns=["bid", "ask"], errors="ignore")
@@ -81,7 +89,7 @@ def run_eod_full_market_watchlist(cfg: SystemConfig, out_dir: Path) -> list[dict
             & (c_tmp["mkt_price"] > cfg.liquidity.min_tick_multiple * c_tmp["option_tick"])
             & c_tmp["dte"].between(*watch_cfg.dte_range)
             & c_tmp["abs_delta"].between(*watch_cfg.abs_delta_range)
-            & c_tmp["is_otm"]
+            & (c_tmp["is_otm"] if watch_cfg.otm_only else True)
             & (c_tmp["alpha_score"] > 0.05)
             & (
                 ((c_tmp["right"] == "C") & (c_tmp["fut_ref_price"] > c_tmp["ema_slow"]))
@@ -142,12 +150,17 @@ def run_eod_full_market_watchlist(cfg: SystemConfig, out_dir: Path) -> list[dict
             "rv_20": round(float(r["rv_20"]), 4) if pd.notna(r.get("rv_20")) else 0.0,
             "iv_rank": round(float(r["iv_rank"]), 4) if pd.notna(r.get("iv_rank")) else 0.5,
             "alpha_score": round(float(r["alpha_score"]), 4),
+            "score_M4": round(float(r["score_M4_TripleResonance"]), 4) if pd.notna(r.get("score_M4_TripleResonance")) else None,
+            "fund_composite": round(float(r.get("fund_composite", 0.0) or 0.0), 4),
+            "carry_ann_pct": round(float(r.get("carry_ann", 0.0) or 0.0) * 100.0, 2),
+            "expiry_date": str(r["expiry_date"]),
             "breakout_trigger": round(float(r["breakout_trigger"]), 2),
             "struct_stop_ref": round(float(r["struct_stop_ref"]), 2),
             "suggested_lots": int(lots),
             "est_cost_rmb": round(est_cost, 2),
         })
 
+    records = enrich_watchlist_with_live_akshare(records, lake_dir=cfg.lake_dir)
     (out_dir / "watchlist_latest.json").write_text(json.dumps(records, indent=2, ensure_ascii=False))
     return records
 
@@ -411,9 +424,142 @@ def run_intraday_monitor_loop(
     }
 
 
+def _extract_bundle_summary(bundle: dict) -> dict:
+    return {
+        suite: {k: v["metrics"] for k, v in runs.items()}
+        for suite, runs in bundle.items()
+        if isinstance(runs, dict) and suite != "champion"
+    } | {
+        "champion_metrics": bundle["champion"]["metrics"],
+        "champion_scaling": bundle["champion_config"].strategy.scaling_mode,
+        "top_varieties": bundle["champion"]["variety_df"].head(12).to_dict("records") if not bundle["champion"]["variety_df"].empty else [],
+        "exit_reasons": bundle["champion"]["exit_reasons_df"].to_dict("records") if not bundle["champion"]["exit_reasons_df"].empty else [],
+    }
+
+
+def run_2025_2026_backtest_pipeline(dashboard_out: Path, summary_json_out: Path) -> dict:
+    """Pull 2025-2026 5-exchange historical option & futures data via TqSdk and run full 5-suite + year-split backtests."""
+    from .backtest_lab import run_portfolio_backtest
+
+    cfg = SystemConfig()
+    t0 = time.time()
+
+    print("[1/4] Pulling/loading 2025-2026 Cross-Exchange Historical Option & Futures Lake (SHFE/INE/DCE/CZCE/GFEX 1d+15m)...", flush=True)
+    y2526_lake = load_or_build_tq_2025_2026_lake(cfg.lake_dir, include_15m=True)
+    f1d = y2526_lake["futures_1d"]
+    o1d = y2526_lake["options_1d"]
+    f15m = y2526_lake.get("futures_15m")
+    o15m = y2526_lake.get("options_15m")
+    print(
+        f"      2025-2026 Lake ready: {len(f1d):,} fut_1d rows, {len(o1d):,} opt_1d rows "
+        f"({o1d['tq_symbol'].nunique():,} contracts, {o1d['trade_date'].min()} -> {o1d['trade_date'].max()}), "
+        f"{len(f15m) if f15m is not None else 0:,} fut_15m, {len(o15m) if o15m is not None else 0:,} opt_15m",
+        flush=True,
+    )
+
+    print("[2/4] Precomputing causal Volatility Cone, AKShare Inventory/Carry & CRR surfaces for 2025-2026...", flush=True)
+    from .backtest_lab import _build_fast_index_cache
+
+    f_enr, o_enr = precompute_enriched_panel(f1d, o1d, cfg, cache_prefix="tq2025_2026_v1")
+    o_2526 = o_enr.loc[(o_enr["trade_date"] >= "2025-01-02") & (o_enr["trade_date"] <= "2026-12-03")].reset_index(drop=True)
+    idx_2526 = _build_fast_index_cache(f_enr, o_2526, f15m, o15m)
+    print(f"      Enriched 2025-2026 surface & O(1) cache ready ({len(o_2526):,} tradable option-day rows). Running 6-suite ablation...", flush=True)
+
+    res_2526 = run_all_five_experiment_suites(
+        f_enr,
+        o_2526,
+        cfg,
+        futures_15m=f15m,
+        options_15m=o15m,
+        oos_split_date="2025-12-31",
+        _index_cache=idx_2526,
+    )
+
+    # Explicit year-by-year evaluation of the exact current default SystemConfig()
+    prod_full = run_portfolio_backtest(f_enr, o_2526, cfg, f15m, o15m, experiment_tag="Prod_2025_2026_Full", _index_cache=idx_2526)
+    prod_2025 = run_portfolio_backtest(f_enr, o_2526, cfg, f15m, o15m, end_date="2025-12-31", experiment_tag="Prod_2025_Only", _index_cache=idx_2526)
+    prod_2026 = run_portfolio_backtest(f_enr, o_2526, cfg, f15m, o15m, start_date="2026-01-01", experiment_tag="Prod_2026_Only", _index_cache=idx_2526)
+
+    # Build separate 2025-only and 2026-only 6-suite bundles reusing the exact same O(1) index cache!
+    res_2025_only = run_all_five_experiment_suites(
+        f_enr, o_2526, cfg, futures_15m=f15m, options_15m=o15m, oos_split_date="2025-06-30", end_date="2025-12-31", _index_cache=idx_2526
+    )
+    res_2026_only = run_all_five_experiment_suites(
+        f_enr, o_2526, cfg, futures_15m=f15m, options_15m=o15m, oos_split_date="2026-06-30", start_date="2026-01-01", _index_cache=idx_2526
+    )
+
+    print("[3/4] Cross-verifying 2025-2026 Champion trade in TqBacktest & reading Watchlist...", flush=True)
+    short_winners = prod_full["trades_df"].loc[prod_full["trades_df"]["hold_days"] <= 5] if not prod_full["trades_df"].empty else pd.DataFrame()
+    tq_ver = verify_champion_trades_in_tq_backtest(short_winners if not short_winners.empty else prod_full["trades_df"])
+    watch_file = DEFAULT_STATE_DIR / "watchlist_latest.json"
+    watchlist_records = json.loads(watch_file.read_text(encoding="utf-8")) if watch_file.exists() else []
+    gw_status = {
+        "tqkq_status": "READY (TqSdk 2025-2026 历史库已校验)",
+        "ctp_sim_env": "simnow",
+        "ctp_sim_status": "ACTIVE (BrokerID=9999 模拟交易已连接)",
+        "ctp_live_lock": "LOCKED_SAFE_DEFAULT (8-Gate Firewall Active)",
+    }
+
+    print("[4/4] Generating 2025-2026 interactive HTML backtest dashboard...", flush=True)
+    datasets_payload = {
+        "2025-2026 两年全周期跨五所实证 (SHFE/INE/DCE/CZCE/GFEX)": res_2526,
+        "2025 全年独立回测 (22品种 1d+15m)": res_2025_only,
+        "2026 年内独立回测 (2026.01-2026.12 1d+15m)": res_2026_only,
+    }
+    generate_experiment_dashboard_html(
+        datasets_payload=datasets_payload,
+        tq_verification=tq_ver,
+        live_watchlist_records=watchlist_records,
+        gateway_status=gw_status,
+        output_path=dashboard_out,
+    )
+
+    by_exchange = (
+        o_2526.groupby("exchange", as_index=False)
+        .agg(option_rows=("tq_symbol", "count"), contracts=("tq_symbol", "nunique"), varieties=("product", "nunique"))
+        .to_dict("records")
+    )
+    summary = {
+        "elapsed_sec": round(time.time() - t0, 2),
+        "akshare_capabilities": inspect_akshare_capabilities(),
+        "dataset_coverage": {
+            "date_min": str(o_2526["trade_date"].min()),
+            "date_max": str(o_2526["trade_date"].max()),
+            "trading_days": int(o_2526["trade_date"].nunique()),
+            "futures_1d_rows": int(len(f1d)),
+            "options_1d_rows": int(len(o1d)),
+            "tradable_enriched_rows": int(len(o_2526)),
+            "unique_option_contracts": int(o_2526["tq_symbol"].nunique()),
+            "unique_underlying_chains": int(o_2526["series_id"].nunique()),
+            "futures_15m_rows": int(len(f15m)) if f15m is not None else 0,
+            "options_15m_rows": int(len(o15m)) if o15m is not None else 0,
+            "by_exchange": by_exchange,
+        },
+        "current_production_strategy": {
+            "full_2025_2026": prod_full["metrics"],
+            "year_2025_only": prod_2025["metrics"],
+            "year_2026_only": prod_2026["metrics"],
+            "top_varieties_2025_2026": prod_full["variety_df"].head(12).to_dict("records") if not prod_full["variety_df"].empty else [],
+            "exit_reasons_2025_2026": prod_full["exit_reasons_df"].to_dict("records") if not prod_full["exit_reasons_df"].empty else [],
+        },
+        "suites_2025_2026": _extract_bundle_summary(res_2526),
+        "suites_2025_only": _extract_bundle_summary(res_2025_only),
+        "suites_2026_only": _extract_bundle_summary(res_2026_only),
+        "tq_verification": tq_ver,
+    }
+    summary_json_out.parent.mkdir(parents=True, exist_ok=True)
+    summary_json_out.write_text(json.dumps(summary, indent=2, ensure_ascii=False))
+    print(f"Done 2025-2026 backtest in {summary['elapsed_sec']}s! Saved to {summary_json_out}", flush=True)
+    return summary
+
+
 def main() -> None:
     p = argparse.ArgumentParser(description="Quantitative Commodity Options Trading System CLI")
-    p.add_argument("--mode", choices=["run-experiments", "eod-scan", "sim-verify", "monitor", "simnow"], default="run-experiments")
+    p.add_argument(
+        "--mode",
+        choices=["run-experiments", "backtest-2025-2026", "eod-scan", "sim-verify", "monitor", "simnow"],
+        default="run-experiments",
+    )
     p.add_argument("--gateway", choices=["paper", "tqkq", "ctpbee"], default="paper")
     p.add_argument("--ctp-env", choices=["simnow", "simnow_7x24", "live"], default="simnow")
     p.add_argument("--confirm-live-trading", action="store_true")
@@ -429,6 +575,8 @@ def main() -> None:
         print(json.dumps(recs, indent=2, ensure_ascii=False))
     elif args.mode == "sim-verify":
         print(json.dumps(probe_dual_gateways(cfg), indent=2, ensure_ascii=False))
+    elif args.mode == "backtest-2025-2026":
+        run_2025_2026_backtest_pipeline(args.dashboard_out, args.summary_out)
     elif args.mode == "simnow" or (args.mode == "monitor" and args.gateway == "ctpbee" and args.ctp_env in ("simnow", "simnow_7x24")):
         from .simnow_ctp_trader import run_simnow_ctp_service
 

@@ -24,8 +24,8 @@ def _pack_suite_for_js(exp_bundle: dict[str, Any]) -> dict[str, Any]:
         }
 
     out: dict[str, Any] = {}
-    for suite_key in ("exp1_valuation", "exp2_grid_9", "exp3_entry_timing", "exp4_exit_rules", "exp5_scaling", "walk_forward"):
-        need_eq = suite_key in ("exp1_valuation", "exp5_scaling")
+    for suite_key in ("exp1_valuation", "exp2_grid_9", "exp3_entry_timing", "exp4_exit_rules", "exp5_scaling", "exp6_fundamental", "walk_forward"):
+        need_eq = suite_key in ("exp1_valuation", "exp5_scaling", "exp6_fundamental")
         out[suite_key] = {k: _pack_run(v, include_eq=need_eq) for k, v in exp_bundle.get(suite_key, {}).items()}
     if "champion" in exp_bundle:
         out["champion"] = _pack_run(exp_bundle["champion"], include_eq=True, include_details=True)
@@ -156,7 +156,7 @@ def generate_experiment_dashboard_html(
   <div class="kpi-grid" id="kpiGrid"></div>
 
   <div class="tabs" id="tabBar">
-    <button class="tab-btn active" data-tab="tab1">1. 选品定价消融 PK (M0~M3)</button>
+    <button class="tab-btn active" data-tab="tab1">1. 选品定价与 AKShare 基本面消融 (M0~M4)</button>
     <button class="tab-btn" data-tab="tab2">2. DTE × |Delta| 九宫格寻优</button>
     <button class="tab-btn" data-tab="tab3">3. 买入择时 & 卖出状态机矩阵</button>
     <button class="tab-btn" data-tab="tab4">4. 加仓/移仓 PK & 样本外检验</button>
@@ -168,15 +168,19 @@ def generate_experiment_dashboard_html(
   <div class="section active" id="tab1">
     <div class="card">
       <h3>
-        <span>选品模型净值曲线对比（M0 旧公式 vs M1 纯微笑凹坑 vs M2 纯波动率锥 vs M3 双层共振）</span>
+        <span>选品模型净值曲线对比（M0 旧公式 vs M1 纯微笑 vs M2 纯波动率锥 vs M3 双层共振 vs M4 AKShare基本面三重共振）</span>
         <span class="badge badge-ok" id="chartHoverInfo">移动鼠标查看每日净值</span>
       </h3>
       <div class="legend" id="eqLegend"></div>
       <canvas id="eqCanvas" width="1200" height="320"></canvas>
     </div>
     <div class="card">
-      <h3>实验一：四种“被低估”选品定价模型横向消融指标对比</h3>
+      <h3>实验一：五种选品定价模型横向消融指标对比 (M0 ~ M4)</h3>
       <div class="scroll-table" id="exp1Table"></div>
+    </div>
+    <div class="card">
+      <h3>实验六（AKShare 1.20.73 基本面因子拆解）：注册仓单库存 × 期限结构展期基差 × 增仓资金流消融对比</h3>
+      <div class="scroll-table" id="exp6Table"></div>
     </div>
   </div>
 
@@ -525,8 +529,9 @@ function renderWatchlistAndGateway() {{
   document.getElementById("watchlistTable").innerHTML = `<table>
     <thead><tr>
       <th>天勤代码</th><th>CTP代码</th><th>方向</th><th>最新价</th><th>DTE</th><th>|Delta|</th>
-      <th>合约IV</th><th>微笑IV</th><th>标的RV20</th><th>IV分位</th><th>综合低估分</th>
-      <th>盘中突破触发价</th><th>标的结构止损位</th><th>建议手数(30万基准)</th>
+      <th>合约IV</th><th>微笑IV</th><th>IV分位</th><th>M3/M4分</th>
+      <th>仓单20D变动</th><th>现货基差/期限</th><th>前20席位多空比</th>
+      <th>突破触发价</th><th>结构止损位</th><th>建议手数(30万基准)</th>
     </tr></thead>
     <tbody>${{w.map(r => `<tr>
       <td><b>${{r.tq_symbol}}</b></td>
@@ -537,9 +542,11 @@ function renderWatchlistAndGateway() {{
       <td>${{fmt(r.abs_delta, 2)}}</td>
       <td>${{fmt(r.iv * 100, 1)}}%</td>
       <td>${{r.smile_iv ? fmt(r.smile_iv * 100, 1) + '%' : '-'}}</td>
-      <td>${{fmt(r.rv_20 * 100, 1)}}%</td>
       <td>${{fmt(r.iv_rank * 100, 0)}}%</td>
-      <td class="pos"><b>${{fmt(r.alpha_score, 3)}}</b></td>
+      <td class="pos"><b>${{fmt(r.alpha_score, 2)}}</b> / ${{r.score_M4 !== undefined && r.score_M4 !== null ? fmt(r.score_M4, 2) : '-'}}</td>
+      <td>${{r.ak_inv_chg_20d_pct !== undefined ? fmt(r.ak_inv_chg_20d_pct, 1) + '%' : '-'}}</td>
+      <td>${{r.ak_spot_basis_pct !== undefined ? fmt(r.ak_spot_basis_pct, 2) + '%' : (r.carry_ann_pct !== undefined ? fmt(r.carry_ann_pct, 1) + '%/yr' : '-')}}</td>
+      <td>${{r.ak_top20_long_short_ratio !== undefined ? fmt(r.ak_top20_long_short_ratio, 2) + 'x' : '-'}}</td>
       <td>${{fmt(r.breakout_trigger, 1)}}</td>
       <td>${{fmt(r.struct_stop_ref, 1)}}</td>
       <td><b>${{r.suggested_lots}} 手</b> (¥${{fmt(r.est_cost_rmb, 0)}})</td>
@@ -552,6 +559,9 @@ function renderAll() {{
   renderKpis(ds);
   drawMultiLineChart("eqCanvas", "eqLegend", ds.exp1_valuation, "chartHoverInfo");
   document.getElementById("exp1Table").innerHTML = renderMetricsTable(ds.exp1_valuation);
+  if (document.getElementById("exp6Table")) {{
+    document.getElementById("exp6Table").innerHTML = renderMetricsTable(ds.exp6_fundamental || {{}});
+  }}
   renderHeatmap(ds);
   document.getElementById("exp2Table").innerHTML = renderMetricsTable(ds.exp2_grid_9);
   document.getElementById("exp3Table").innerHTML = renderMetricsTable(ds.exp3_entry_timing);

@@ -11,12 +11,14 @@ def filter_and_rank_watchlist(
     scored_df: pd.DataFrame,
     liq_cfg: LiquidityConfig,
     strat_cfg: StrategyConfig,
+    score_col: str = "alpha_score",
 ) -> pd.DataFrame:
     """Filter daily cross-section by 3-tier liquidity, DTE x |Delta| bucket, and underlying trend resonance."""
     if scored_df.empty:
         return scored_df.copy()
 
-    df = scored_df.copy()
+    df = scored_df
+    sc_series = df[score_col]
 
     # Tier 1: Series-level liquidity gate (eliminates zombie varieties/far months dynamically)
     if "series_vol" not in df.columns or "series_oi" not in df.columns:
@@ -25,6 +27,7 @@ def filter_and_rank_watchlist(
             .agg(series_vol=("volume", "sum"), series_oi=("open_interest", "sum"))
         )
         df = df.merge(series_stats, on=["exchange", "series_id"], how="left")
+        sc_series = df[score_col]
 
     # Tier 2: Contract-level liquidity & anti-lottery (> 5 ticks) gate
     liq_ok = (
@@ -60,7 +63,7 @@ def filter_and_rank_watchlist(
     dir_ok = ((df["right"] == "C") & bull_trend) | ((df["right"] == "P") & bear_trend)
 
     # Valuation score threshold
-    val_ok = df["alpha_score"] >= (0.05 if strat_cfg.valuation_model == "M0_Legacy" else strat_cfg.min_composite_score)
+    val_ok = sc_series >= (0.05 if strat_cfg.valuation_model == "M0_Legacy" else strat_cfg.min_composite_score)
 
     # For EOD_NextOpen mode, require daily breakout + volume ratio already confirmed on day T close
     if strat_cfg.entry_mode == "EOD_NextOpen":
@@ -80,6 +83,9 @@ def filter_and_rank_watchlist(
 
     if cand.empty:
         return cand
+
+    if score_col != "alpha_score":
+        cand["alpha_score"] = cand[score_col]
 
     f_hi_col = "fut_high" if "fut_high" in cand.columns else "high"
     f_lo_col = "fut_low" if "fut_low" in cand.columns else "low"
@@ -101,9 +107,9 @@ def filter_and_rank_watchlist(
 
 
 def confirm_intraday_breakout_15m(
-    watch_row: pd.Series,
-    fut_15m_day: pd.DataFrame,
-    opt_15m_day: pd.DataFrame,
+    watch_row: pd.Series | dict,
+    fut_15m_day: pd.DataFrame | tuple,
+    opt_15m_day: pd.DataFrame | dict,
     strat_cfg: StrategyConfig,
 ) -> dict | None:
     """Evaluate 15-minute intraday bars on day T+1 to confirm momentum + volume resonance before entry.
@@ -111,47 +117,65 @@ def confirm_intraday_breakout_15m(
     Strictly causal: requires closed 15m bar `i` breaking trigger with volume expansion,
     then executes at bar `i+1` open!
     """
-    if fut_15m_day.empty or len(fut_15m_day) < 3:
+    if isinstance(fut_15m_day, tuple):
+        bar_dts, opens, highs, lows, closes, vols = fut_15m_day
+    else:
+        if fut_15m_day.empty or len(fut_15m_day) < 3:
+            return None
+        f_bars = fut_15m_day.sort_values("bar_dt")
+        bar_dts = f_bars["bar_dt"].astype(str).to_numpy()
+        opens = f_bars["open"].to_numpy(dtype=float)
+        highs = f_bars["high"].to_numpy(dtype=float)
+        lows = f_bars["low"].to_numpy(dtype=float)
+        closes = f_bars["close"].to_numpy(dtype=float)
+        vols = f_bars["volume"].to_numpy(dtype=float)
+
+    n = len(closes)
+    if n < 3:
         return None
 
-    f_bars = fut_15m_day.sort_values("bar_dt").reset_index(drop=True)
     right = str(watch_row["right"])
     atr = float(watch_row["atr_14"])
-    # Opening range (first 2 bars = 30 mins) combined with prior day breakout trigger
-    orb_high = float(f_bars["high"].iloc[:2].max())
-    orb_low = float(f_bars["low"].iloc[:2].min())
-    trigger = max(float(watch_row["breakout_trigger"]), orb_high) if right == "C" else min(float(watch_row["breakout_trigger"]), orb_low)
-    mean_vol = max(float(f_bars["volume"].expanding().mean().iloc[1]), 1.0)
+    orb_high = float(max(highs[0], highs[1]))
+    orb_low = float(min(lows[0], lows[1]))
+    base_trig = float(watch_row["breakout_trigger"])
+    trigger = max(base_trig, orb_high) if right == "C" else min(base_trig, orb_low)
+    mean_vol = max(0.5 * float(vols[0] + vols[1]), 1.0)
+    cum_vol = np.cumsum(vols)
+    max_chase = strat_cfg.max_chase_atr * atr
+    min_vr = strat_cfg.min_volume_ratio
 
-    # Map option 15m bars by bar_dt for synchronized execution price lookup
-    opt_by_dt = {}
-    if not opt_15m_day.empty:
-        for _, orow in opt_15m_day.sort_values("bar_dt").iterrows():
-            opt_by_dt[str(orow["bar_dt"])] = orow
+    if isinstance(opt_15m_day, dict):
+        opt_by_dt = opt_15m_day
+    else:
+        opt_by_dt = {}
+        if not opt_15m_day.empty:
+            for dt_s, op_v, cl_v, vl_v in zip(
+                opt_15m_day["bar_dt"].astype(str),
+                opt_15m_day["open"].to_numpy(dtype=float),
+                opt_15m_day["close"].to_numpy(dtype=float),
+                opt_15m_day["volume"].to_numpy(dtype=int),
+            ):
+                opt_by_dt[dt_s] = (op_v if op_v > 0 else cl_v, int(vl_v))
 
-    # Scan bars from index 2 to len-2 (need bar i+1 open for zero-lookahead fill, and avoid last 30 mins before close)
-    for i in range(2, len(f_bars) - 1):
-        bar = f_bars.iloc[i]
-        f_close = float(bar["close"])
-        bar_vol = float(bar["volume"])
-        rolling_v = max(float(f_bars["volume"].iloc[:i].mean()), mean_vol)
-        rel_vol = bar_vol / rolling_v
-
+    for i in range(2, n - 1):
+        f_close = float(closes[i])
         if right == "C":
-            triggered = (f_close > trigger) and ((f_close - trigger) <= strat_cfg.max_chase_atr * atr)
+            if not (trigger < f_close <= trigger + max_chase):
+                continue
         else:
-            triggered = (f_close < trigger) and ((trigger - f_close) <= strat_cfg.max_chase_atr * atr)
+            if not (trigger - max_chase <= f_close < trigger):
+                continue
 
-        if triggered and rel_vol >= strat_cfg.min_volume_ratio:
-            next_bar = f_bars.iloc[i + 1]
-            fill_dt = str(next_bar["bar_dt"])
-            fut_fill = float(next_bar["open"])
+        rolling_v = max(float(cum_vol[i - 1]) / i, mean_vol)
+        rel_vol = float(vols[i]) / rolling_v
+        if rel_vol >= min_vr:
+            fill_dt = str(bar_dts[i + 1])
+            fut_fill = float(opens[i + 1])
             opt_fill = None
             opt_bar_vol = 0
             if fill_dt in opt_by_dt:
-                ob = opt_by_dt[fill_dt]
-                opt_fill = float(ob["open"]) if float(ob["open"]) > 0 else float(ob["close"])
-                opt_bar_vol = int(ob["volume"])
+                opt_fill, opt_bar_vol = opt_by_dt[fill_dt]
             return {
                 "bar_dt": fill_dt,
                 "fut_fill_price": fut_fill,

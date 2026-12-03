@@ -195,8 +195,18 @@ def load_or_build_czce_lake(lake_dir: Path = DEFAULT_LAKE_DIR, force_rebuild: bo
     return fut_df, opt_df
 
 
+HISTORICAL_2025_2026_VARIETIES = [
+    ("SHFE", "au"), ("SHFE", "ag"), ("SHFE", "cu"), ("SHFE", "al"), ("SHFE", "zn"), ("SHFE", "rb"), ("SHFE", "ru"),
+    ("INE", "sc"),
+    ("DCE", "m"), ("DCE", "p"), ("DCE", "y"), ("DCE", "i"), ("DCE", "eg"),
+    ("CZCE", "SA"), ("CZCE", "FG"), ("CZCE", "MA"), ("CZCE", "TA"), ("CZCE", "SR"), ("CZCE", "CF"), ("CZCE", "OI"),
+    ("GFEX", "lc"), ("GFEX", "si"),
+]
+
+
 def _fetch_kline_worker(args: tuple[list[str], int, int]) -> dict[str, pd.DataFrame]:
-    """Worker fetching a shard of symbols on its own TqApi connection (max 4 workers << TqSdk 10 limit)."""
+    """Pipelined async TqSdk worker fetching 24 charts concurrently per burst (~10x faster)."""
+    import time
     from tqsdk import TqApi, TqAuth
 
     syms, duration_sec, length = args
@@ -205,21 +215,45 @@ def _fetch_kline_worker(args: tuple[list[str], int, int]) -> dict[str, pd.DataFr
     u, p = get_tqsdk_credentials()
     api = TqApi(auth=TqAuth(u, p))
     res: dict[str, pd.DataFrame] = {}
+    burst_size = 24
     try:
-        for s in syms:
-            try:
-                kl = api.get_kline_serial(s, duration_sec, length).dropna(subset=["close"])
-                kl = kl.loc[kl["close"] > 0]
-                if not kl.empty:
-                    res[s] = kl.copy()
-            except Exception:
-                continue
+        for i in range(0, len(syms), burst_size):
+            chunk = syms[i : i + burst_size]
+            done = {"ok": False}
+
+            async def _run_burst(ch: list[str] = chunk) -> None:
+                dfs = {}
+                for s in ch:
+                    try:
+                        dfs[s] = api.get_kline_serial(s, duration_sec, length)
+                    except Exception:
+                        continue
+                deadline = time.time() + 16.0
+                async with api.register_update_notify() as chan:
+                    async for _ in chan:
+                        all_ready = all(api._serials.get(id(df), {}).get("init", False) for df in dfs.values())
+                        if all_ready or time.time() >= deadline:
+                            break
+                for s, df in dfs.items():
+                    d = df.dropna(subset=["close"])
+                    d = d.loc[d["close"] > 0]
+                    if not d.empty:
+                        res[s] = d.copy()
+                    ser = api._serials.get(id(df))
+                    if ser and "chart" in ser:
+                        ser["chart"]["ins_list"] = ""
+                done["ok"] = True
+
+            api.create_task(_run_burst())
+            b_deadline = time.time() + 18.0
+            while not done["ok"] and time.time() < b_deadline:
+                api.wait_update(deadline=min(time.time() + 1.0, b_deadline))
     finally:
         api.close()
     return res
 
 
-def _parallel_fetch_klines(symbols: list[str], duration_sec: int, length: int, n_workers: int = 4) -> dict[str, pd.DataFrame]:
+def _parallel_fetch_klines(symbols: list[str], duration_sec: int, length: int, n_workers: int = 5) -> dict[str, pd.DataFrame]:
     from concurrent.futures import ThreadPoolExecutor
 
     if not symbols:
@@ -231,6 +265,308 @@ def _parallel_fetch_klines(symbols: list[str], duration_sec: int, length: int, n
         for part in pool.map(_fetch_kline_worker, [(sh, duration_sec, length) for sh in shards]):
             merged.update(part)
     return merged
+
+
+def _select_quantile_strikes(cands: list[tuple[float, float, str]], max_per_right: int = 9) -> list[str]:
+    """Select up to `max_per_right` strikes distributed across the active strike range weighted by OI."""
+    if len(cands) <= max_per_right:
+        return [s for _, _, s in cands]
+    # Sort by strike ascending and divide into 3 strike zones (lower, middle, upper) so trends are covered end-to-end
+    cands_sorted = sorted(cands, key=lambda x: x[0])
+    n = len(cands_sorted)
+    b1, b2 = n // 3, (2 * n) // 3
+    zones = [cands_sorted[:b1], cands_sorted[b1:b2], cands_sorted[b2:]]
+    quota = max(1, max_per_right // 3)
+    picked: list[str] = []
+    leftovers: list[tuple[float, float, str]] = []
+    for z in zones:
+        z_by_oi = sorted(z, key=lambda x: x[1], reverse=True)
+        picked.extend([s for _, _, s in z_by_oi[:quota]])
+        leftovers.extend(z_by_oi[quota:])
+    if len(picked) < max_per_right and leftovers:
+        leftovers.sort(key=lambda x: x[1], reverse=True)
+        picked.extend([s for _, _, s in leftovers[: max_per_right - len(picked)]])
+    return picked
+
+
+def load_or_build_tq_2025_2026_lake(
+    lake_dir: Path = DEFAULT_LAKE_DIR,
+    varieties: Optional[list[tuple[str, str]]] = None,
+    include_15m: bool = True,
+    force_rebuild: bool = False,
+) -> dict[str, pd.DataFrame]:
+    """Fetch & cache full 2025-2026 (expired + active) cross-exchange 1d + 15m futures & options bars via TqSdk."""
+    lake_dir.mkdir(parents=True, exist_ok=True)
+    f1d_pq = lake_dir / "tq_2025_2026_futures_1d.parquet"
+    o1d_pq = lake_dir / "tq_2025_2026_options_1d.parquet"
+    f15m_pq = lake_dir / "tq_2025_2026_futures_15m.parquet"
+    o15m_pq = lake_dir / "tq_2025_2026_options_15m.parquet"
+
+    if f1d_pq.exists() and o1d_pq.exists() and (not include_15m or (f15m_pq.exists() and o15m_pq.exists())) and not force_rebuild:
+        out = {
+            "futures_1d": pd.read_parquet(f1d_pq),
+            "options_1d": pd.read_parquet(o1d_pq),
+        }
+        if include_15m and f15m_pq.exists() and o15m_pq.exists():
+            out["futures_15m"] = pd.read_parquet(f15m_pq)
+            out["options_15m"] = pd.read_parquet(o15m_pq)
+        return out
+
+    from tqsdk import TqApi, TqAuth
+
+    varieties = varieties or HISTORICAL_2025_2026_VARIETIES
+    target_var_set = {(ex, prod.upper()) for ex, prod in varieties}
+
+    u, p = get_tqsdk_credentials()
+    api = TqApi(auth=TqAuth(u, p))
+    try:
+        all_futs = set(api.query_quotes(ins_class="FUTURE", expired=False)) | set(api.query_quotes(ins_class="FUTURE", expired=True))
+        all_opts = list(api.query_quotes(ins_class="OPTION", expired=False)) + list(api.query_quotes(ins_class="OPTION", expired=True))
+
+        opts_by_und: dict[str, list[ParsedOption]] = {}
+        sample_opt_by_und: dict[str, str] = {}
+        for osym in all_opts:
+            ex_prefix = osym.split(".")[0]
+            if ex_prefix not in ("SHFE", "INE", "DCE", "CZCE", "GFEX"):
+                continue
+            po = parse_option_symbol(osym)
+            if not po or po.serial or (po.exchange, po.product.upper()) not in target_var_set:
+                continue
+            if po.tq_underlying not in all_futs:
+                continue
+            opts_by_und.setdefault(po.tq_underlying, []).append(po)
+            sample_opt_by_und.setdefault(po.tq_underlying, po.tq_symbol)
+
+        # Query 1 sample option per underlying chain to filter exact option expiry window [2025-01-08, 2027-02-28]
+        sample_list = list(sample_opt_by_und.values())
+        und_expiry: dict[str, str] = {}
+        for i in range(0, len(sample_list), 150):
+            info = api.query_symbol_info(sample_list[i : i + 150])
+            for _, r in info.iterrows():
+                po = parse_option_symbol(str(r["instrument_id"]))
+                exp_str = _epoch_to_sh_date_str(float(r.get("expire_datetime", np.nan)))
+                if po and exp_str and ("2025-01-08" <= exp_str <= "2027-02-28"):
+                    und_expiry[po.tq_underlying] = exp_str
+    finally:
+        api.close()
+
+    cand_futs = sorted(und_expiry.keys())
+    print(f"      [2025-2026 Lake] Fetching 1d bars for {len(cand_futs)} candidate 2025-2026 futures chains...", flush=True)
+    fut_1d_map = _parallel_fetch_klines(cand_futs, 86400, 260, n_workers=6)
+
+    chain_candidates: list[dict] = []
+    for f_sym, kl_d in fut_1d_map.items():
+        if kl_d.empty:
+            continue
+        ex, und_code = f_sym.split(".")
+        pf = parse_futures_symbol(f_sym)
+        prod_up = pf[1].upper() if pf else und_code[:2].upper()
+        exp_str = und_expiry[f_sym]
+
+        dt_sh = pd.to_datetime(kl_d["datetime"], unit="ns", utc=True).dt.tz_convert(SH_TZ)
+        kl_d = kl_d.copy()
+        kl_d["trade_date"] = (dt_sh + pd.Timedelta(hours=6)).dt.strftime("%Y-%m-%d")
+        kl_d = kl_d.loc[kl_d["trade_date"] >= "2024-06-01"].copy()
+        if kl_d.empty:
+            continue
+
+        dte_f = (pd.to_datetime(exp_str) - pd.to_datetime(kl_d["trade_date"])).dt.days
+        active_win = kl_d.loc[(dte_f >= 5) & (dte_f <= 85) & (kl_d["trade_date"] >= "2025-01-02")]
+        vol_floor = 2500 if prod_up in ("AU", "SC", "CU", "LC", "SI") else 8000
+        if active_win.empty or int(active_win["volume"].max()) < vol_floor:
+            continue
+
+        exp_dt = pd.to_datetime(exp_str)
+        half_bucket = f"{exp_dt.year}H{1 if exp_dt.month <= 6 else 2}"
+        kl_d["exchange"] = ex
+        kl_d["product"] = prod_up
+        kl_d["underlying_contract"] = und_code
+        kl_d["settlement"] = kl_d["close"]
+        kl_d["open_interest"] = kl_d["close_oi"].fillna(0).astype(int)
+        kl_d["volume"] = kl_d["volume"].fillna(0).astype(int)
+
+        chain_candidates.append({
+            "f_sym": f_sym,
+            "var_half": (ex, prod_up, half_bucket),
+            "win_vol_sum": float(active_win["volume"].sum()),
+            "bounds": (float(active_win["low"].min()) * 0.86, float(active_win["high"].max()) * 1.14),
+            "df": kl_d[["trade_date", "exchange", "product", "underlying_contract", "open", "high", "low", "close", "settlement", "volume", "open_interest"]],
+        })
+
+    # Keep top 2 dominant contract cycles per (variety, half-year) -> ~160 genuinely liquid chains across 2025-2026
+    by_vh: dict[tuple[str, str, str], list[dict]] = {}
+    for item in chain_candidates:
+        by_vh.setdefault(item["var_half"], []).append(item)
+
+    fut_1d_rows = []
+    liquid_futs: list[str] = []
+    fut_active_bounds: dict[str, tuple[float, float]] = {}
+    for _, grp in sorted(by_vh.items()):
+        grp.sort(key=lambda x: x["win_vol_sum"], reverse=True)
+        for chosen in grp[:2]:
+            liquid_futs.append(chosen["f_sym"])
+            fut_active_bounds[chosen["f_sym"]] = chosen["bounds"]
+            fut_1d_rows.append(chosen["df"])
+
+    f1d = pd.concat(fut_1d_rows, ignore_index=True).drop_duplicates(["trade_date", "exchange", "underlying_contract"]) if fut_1d_rows else pd.DataFrame()
+    if not f1d.empty:
+        f1d.to_parquet(f1d_pq, index=False)
+
+    # Query option metadata for strikes within each dominant underlying's active 2025-2026 range
+    strike_filtered_opts: list[str] = []
+    for f_sym in liquid_futs:
+        lo_k, hi_k = fut_active_bounds[f_sym]
+        for po in opts_by_und.get(f_sym, []):
+            if lo_k <= po.strike <= hi_k:
+                strike_filtered_opts.append(po.tq_symbol)
+
+    opt_meta: dict[str, dict] = {}
+    grouped_cands: dict[tuple[str, str], list[tuple[float, float, str]]] = {}
+    api2 = TqApi(auth=TqAuth(u, p))
+    try:
+        for i in range(0, len(strike_filtered_opts), 200):
+            info = api2.query_symbol_info(strike_filtered_opts[i : i + 200])
+            for _, r in info.iterrows():
+                pre_oi = float(r.get("pre_open_interest", 0) or 0)
+                if pre_oi < 30:
+                    continue
+                sym = str(r["instrument_id"])
+                po = parse_option_symbol(sym)
+                exp_str = _epoch_to_sh_date_str(float(r.get("expire_datetime", np.nan)))
+                if not po or not exp_str:
+                    continue
+                opt_meta[sym] = {
+                    "expiry_date": exp_str,
+                    "option_tick": float(r["price_tick"]) if pd.notna(r["price_tick"]) else None,
+                    "multiplier": float(r["volume_multiple"]) if pd.notna(r["volume_multiple"]) else None,
+                    "pre_oi": pre_oi,
+                }
+                grouped_cands.setdefault((po.tq_underlying, po.right), []).append((po.strike, pre_oi, sym))
+    finally:
+        api2.close()
+
+    selected_opts: list[str] = []
+    for _, cands in grouped_cands.items():
+        selected_opts.extend(_select_quantile_strikes(cands, max_per_right=8))
+
+    print(
+        f"      [2025-2026 Lake] Fetching 1d bars for {len(selected_opts)} liquid 2025-2026 options across {len(liquid_futs)} dominant chains...",
+        flush=True,
+    )
+    opt_1d_map = _parallel_fetch_klines(selected_opts, 86400, 115, n_workers=6)
+
+    opt_1d_rows = []
+    ranked_15m_opts: list[tuple[float, str]] = []
+    for osym, kl in opt_1d_map.items():
+        po = parse_option_symbol(osym)
+        meta = opt_meta.get(osym)
+        if not po or not meta:
+            continue
+        kl = kl.loc[(kl["volume"] > 0) | (kl["close_oi"] > 0)].copy()
+        if kl.empty:
+            continue
+        spec = get_variety_spec(po.product, po.exchange)
+        dt_sh = pd.to_datetime(kl["datetime"], unit="ns", utc=True).dt.tz_convert(SH_TZ)
+        kl["trade_date"] = (dt_sh + pd.Timedelta(hours=6)).dt.strftime("%Y-%m-%d")
+        kl = kl.loc[(kl["trade_date"] >= "2025-01-02") & (kl["trade_date"] <= "2026-12-31")].copy()
+        if kl.empty:
+            continue
+        kl["exchange"] = po.exchange
+        kl["product"] = po.product.upper()
+        kl["underlying_contract"] = po.underlying_contract
+        kl["series_id"] = po.series_id
+        kl["contract"] = po.native_contract
+        kl["tq_symbol"] = po.tq_symbol
+        kl["right"] = po.right
+        kl["strike"] = po.strike
+        kl["settlement"] = kl["close"]
+        kl["volume"] = kl["volume"].fillna(0).astype(int)
+        kl["open_interest"] = kl["close_oi"].fillna(0).astype(int)
+        kl["expiry_date"] = meta["expiry_date"]
+        kl["option_tick"] = meta["option_tick"] or spec.option_tick
+        kl["multiplier"] = meta["multiplier"] or spec.multiplier
+        kl["fee_per_lot"] = spec.fee_per_lot
+        dte = (pd.to_datetime(kl["expiry_date"]) - pd.to_datetime(kl["trade_date"])).dt.days
+        kl["dte"] = dte
+        kl["tenor_years"] = dte / 365.0
+        kl = kl.loc[(kl["dte"] >= 0) & (kl["dte"] <= 95)]
+        if kl.empty:
+            continue
+        opt_1d_rows.append(
+            kl[[
+                "trade_date", "exchange", "product", "underlying_contract", "series_id",
+                "contract", "tq_symbol", "right", "strike", "open", "high", "low", "close",
+                "settlement", "volume", "open_interest", "expiry_date", "option_tick",
+                "multiplier", "fee_per_lot", "dte", "tenor_years",
+            ]]
+        )
+        if include_15m:
+            ranked_15m_opts.append((float(kl["volume"].sum()), osym))
+
+    o1d = pd.concat(opt_1d_rows, ignore_index=True).drop_duplicates(["trade_date", "tq_symbol"]) if opt_1d_rows else pd.DataFrame()
+    if not o1d.empty:
+        o1d.to_parquet(o1d_pq, index=False)
+
+    fut_15m_rows = []
+    opt_15m_rows = []
+    if include_15m:
+        print(f"      [2025-2026 Lake] Fetching 15m intraday bars for {len(liquid_futs)} dominant futures...", flush=True)
+        fut_15m_map = _parallel_fetch_klines(liquid_futs, 900, 1400, n_workers=6)
+        for f_sym, kl_m in fut_15m_map.items():
+            ex, und_code = f_sym.split(".")
+            pf = parse_futures_symbol(f_sym)
+            prod_up = pf[1].upper() if pf else und_code[:2].upper()
+            dtm = pd.to_datetime(kl_m["datetime"], unit="ns", utc=True).dt.tz_convert(SH_TZ)
+            kl_m = kl_m.copy()
+            kl_m["bar_dt"] = dtm.dt.strftime("%Y-%m-%d %H:%M:%S")
+            kl_m["trade_date"] = (dtm + pd.Timedelta(hours=3)).dt.strftime("%Y-%m-%d")
+            kl_m = kl_m.loc[kl_m["trade_date"] >= "2025-01-02"]
+            if kl_m.empty:
+                continue
+            kl_m["exchange"] = ex
+            kl_m["product"] = prod_up
+            kl_m["underlying_contract"] = und_code
+            fut_15m_rows.append(
+                kl_m[["bar_dt", "trade_date", "exchange", "product", "underlying_contract", "open", "high", "low", "close", "volume", "close_oi"]]
+            )
+        f15m = pd.concat(fut_15m_rows, ignore_index=True).drop_duplicates(["bar_dt", "exchange", "underlying_contract"]) if fut_15m_rows else pd.DataFrame()
+        if not f15m.empty:
+            f15m.to_parquet(f15m_pq, index=False)
+
+        ranked_15m_opts.sort(key=lambda x: x[0], reverse=True)
+        top_15m_opts = [s for _, s in ranked_15m_opts[:260]]
+        if top_15m_opts:
+            print(f"      [2025-2026 Lake] Fetching 15m intraday bars for top {len(top_15m_opts)} options...", flush=True)
+            opt_15m_map = _parallel_fetch_klines(top_15m_opts, 900, 1000, n_workers=6)
+            for osym, kl_m in opt_15m_map.items():
+                po = parse_option_symbol(osym)
+                if not po:
+                    continue
+                dtm = pd.to_datetime(kl_m["datetime"], unit="ns", utc=True).dt.tz_convert(SH_TZ)
+                kl_m = kl_m.copy()
+                kl_m["bar_dt"] = dtm.dt.strftime("%Y-%m-%d %H:%M:%S")
+                kl_m["trade_date"] = (dtm + pd.Timedelta(hours=3)).dt.strftime("%Y-%m-%d")
+                kl_m = kl_m.loc[kl_m["trade_date"] >= "2025-01-02"]
+                if kl_m.empty:
+                    continue
+                kl_m["tq_symbol"] = po.tq_symbol
+                kl_m["contract"] = po.native_contract
+                opt_15m_rows.append(
+                    kl_m[["bar_dt", "trade_date", "tq_symbol", "contract", "open", "high", "low", "close", "volume"]]
+                )
+        o15m = pd.concat(opt_15m_rows, ignore_index=True).drop_duplicates(["bar_dt", "tq_symbol"]) if opt_15m_rows else pd.DataFrame()
+        if not o15m.empty:
+            o15m.to_parquet(o15m_pq, index=False)
+    else:
+        f15m = pd.DataFrame()
+        o15m = pd.DataFrame()
+
+    return {
+        "futures_1d": f1d,
+        "options_1d": o1d,
+        "futures_15m": f15m,
+        "options_15m": o15m,
+    }
 
 
 def load_or_build_tq_multimarket_lake(

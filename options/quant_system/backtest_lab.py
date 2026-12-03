@@ -9,6 +9,7 @@ import pandas as pd
 
 from .config import COMMODITY_SPECS, SystemConfig, get_variety_spec
 from .exit_manager import evaluate_exit_decision
+from .fundamental_factors import attach_causal_fundamental_features, compute_fundamental_resonance_scores
 from .position_scaling import OptionPosition, compute_initial_order_lots, evaluate_scaling_or_roll
 from .pricing_surface import compute_underlying_features, score_daily_cross_section
 from .signals_entry import (
@@ -25,17 +26,38 @@ def precompute_enriched_panel(
     cache_prefix: Optional[str] = None,
     force_recompute: bool = False,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Precompute causal underlying Volatility Cone/trend features & all 4 option valuation models once.
+    """Precompute causal underlying Volatility Cone/trend/fundamental features & all valuation models (M0..M4).
 
-    Persists enriched panels to `base_cfg.lake_dir` when `cache_prefix` is supplied.
+    Persists enriched panels to `base_cfg.lake_dir` when `cache_prefix` is supplied, and fast-upgrades
+    legacy caches missing `score_M4_TripleResonance` without re-solving CRR IV trees.
     """
     if cache_prefix and not force_recompute:
         f_pq = base_cfg.lake_dir / f"{cache_prefix}_fut_enriched.parquet"
         o_pq = base_cfg.lake_dir / f"{cache_prefix}_opt_enriched.parquet"
         if f_pq.exists() and o_pq.exists():
-            return pd.read_parquet(f_pq), pd.read_parquet(o_pq)
+            f_cached = pd.read_parquet(f_pq)
+            o_cached = pd.read_parquet(o_pq)
+            if "score_M4_TripleResonance" not in o_cached.columns or "inv_chg_20d" not in f_cached.columns:
+                drop_fund_cols = ["carry_ann", "prod_oi", "oi_chg_5d", "inv_level", "inv_chg_20d", "inv_zscore_60d"]
+                f_base = f_cached.drop(columns=[c for c in drop_fund_cols if c in f_cached.columns])
+                f_cached = attach_causal_fundamental_features(f_base, lake_dir=base_cfg.lake_dir, use_akshare_network=True)
+                o_base = o_cached.drop(columns=[c for c in drop_fund_cols if c in o_cached.columns])
+                f_fund_slice = f_cached[["trade_date", "exchange", "underlying_contract", "inv_level", "inv_chg_20d", "inv_zscore_60d", "carry_ann", "oi_chg_5d"]]
+                o_cached = o_base.merge(f_fund_slice, on=["trade_date", "exchange", "underlying_contract"], how="left")
+                o_cached = compute_fundamental_resonance_scores(o_cached, base_cfg.strategy)
+                f_cached.to_parquet(f_pq, index=False)
+                o_cached.to_parquet(o_pq, index=False)
+            else:
+                # Re-evaluate lightweight M4 weights if StrategyConfig.fundamental_weight changed
+                o_cached = compute_fundamental_resonance_scores(o_cached, base_cfg.strategy)
+            return f_cached, o_cached
 
     fut_feat = compute_underlying_features(futures_1d, base_cfg.strategy)
+    fut_feat = attach_causal_fundamental_features(
+        fut_feat,
+        lake_dir=base_cfg.lake_dir,
+        use_akshare_network=bool(cache_prefix),
+    )
 
     fut_merge_cols = [
         "trade_date", "exchange", "underlying_contract",
@@ -43,6 +65,7 @@ def precompute_enriched_panel(
         "ema_fast", "ema_slow", "prev_high_n", "prev_low_n",
         "fut_vol_ratio", "mom_20" if "mom_20" in fut_feat.columns else "mom_10", "rv_20",
         "rv_cone_p25", "rv_cone_p50", "rv_cone_p75", "rv_cone_min", "rv_cone_max",
+        "inv_level", "inv_chg_20d", "inv_zscore_60d", "carry_ann", "oi_chg_5d",
     ]
     fut_renamed = fut_feat[fut_merge_cols].rename(
         columns={"open": "fut_open", "high": "fut_high", "low": "fut_low"}
@@ -94,15 +117,31 @@ def _build_fast_index_cache(
         for r in fut_feat.to_dict("records")
     }
 
-    fut15_idx: dict[tuple[str, str, str], pd.DataFrame] = {}
+    fut15_idx: dict[tuple[str, str, str], tuple] = {}
     if futures_15m is not None and not futures_15m.empty:
-        for (d, ex, uc), g in futures_15m.groupby(["trade_date", "exchange", "underlying_contract"], sort=False):
-            fut15_idx[(str(d), str(ex), str(uc))] = g
+        f15_s = futures_15m.sort_values("bar_dt")
+        for (d, ex, uc), g in f15_s.groupby(["trade_date", "exchange", "underlying_contract"], sort=False):
+            if len(g) >= 3:
+                fut15_idx[(str(d), str(ex), str(uc))] = (
+                    g["bar_dt"].astype(str).to_numpy(),
+                    g["open"].to_numpy(dtype=float),
+                    g["high"].to_numpy(dtype=float),
+                    g["low"].to_numpy(dtype=float),
+                    g["close"].to_numpy(dtype=float),
+                    g["volume"].to_numpy(dtype=float),
+                )
 
-    opt15_idx: dict[tuple[str, str], pd.DataFrame] = {}
+    opt15_idx: dict[tuple[str, str], dict[str, tuple[float, int]]] = {}
     if options_15m is not None and not options_15m.empty:
-        for (d, sym), g in options_15m.groupby(["trade_date", "tq_symbol"], sort=False):
-            opt15_idx[(str(d), str(sym))] = g
+        for d, sym, bdt, op_v, cl_v, vl_v in zip(
+            options_15m["trade_date"].astype(str),
+            options_15m["tq_symbol"].astype(str),
+            options_15m["bar_dt"].astype(str),
+            options_15m["open"].to_numpy(dtype=float),
+            options_15m["close"].to_numpy(dtype=float),
+            options_15m["volume"].to_numpy(dtype=int),
+        ):
+            opt15_idx.setdefault((d, sym), {})[bdt] = (op_v if op_v > 0 else cl_v, int(vl_v))
 
     return {
         "all_dates": sorted(opt_df_by_date.keys()),
@@ -156,7 +195,7 @@ def run_portfolio_backtest(
     for d_idx, t_date in enumerate(trading_dates):
         is_last_day = d_idx == (len(trading_dates) - 1)
         day_opt_raw = opt_df_by_date[t_date]
-        day_opt_df = day_opt_raw.assign(alpha_score=day_opt_raw[score_col])
+        day_opt_df: Optional[pd.DataFrame] = None
         day_opt_map = opt_map_by_date[t_date]
 
         # ------------------------------------------------------------------
@@ -165,7 +204,7 @@ def run_portfolio_backtest(
         if not pending_watchlist.empty and not is_last_day and len(open_positions) < cfg.risk.max_concurrent_positions:
             opened_today = 0
             held_underlyings = {(p.exchange, p.product) for p in open_positions}
-            for _, w_row in pending_watchlist.iterrows():
+            for w_row in pending_watchlist.to_dict("records"):
                 if opened_today >= cfg.strategy.top_k_per_day or len(open_positions) >= cfg.risk.max_concurrent_positions:
                     break
                 ex_prod = (str(w_row["exchange"]), str(w_row["product"]))
@@ -190,8 +229,8 @@ def run_portfolio_backtest(
                 else:
                     # Intraday_Breakout: use 15m bars when available, else causal OHLCV stop-breakout model
                     f15 = fut15_idx.get((t_date, str(w_row["exchange"]), str(w_row["underlying_contract"])))
-                    if f15 is not None and not f15.empty:
-                        o15 = opt15_idx.get((t_date, tq_sym), pd.DataFrame())
+                    if f15 is not None:
+                        o15 = opt15_idx.get((t_date, tq_sym), {})
                         trig = confirm_intraday_breakout_15m(w_row, f15, o15, cfg.strategy)
                         if trig is None:
                             continue
@@ -385,7 +424,9 @@ def run_portfolio_backtest(
                 continue
 
             # Position continues -> check S1 / S2 / S3 Scaling or Roll (only on days strictly after entry_date)
-            if pos.entry_date < t_date and cur_orow is not None and cur_frow is not None:
+            if pos.entry_date < t_date and cfg.strategy.scaling_mode != "S0_SingleShot" and cur_orow is not None and cur_frow is not None:
+                if cfg.strategy.scaling_mode == "S3_ProfitRoll" and day_opt_df is None:
+                    day_opt_df = day_opt_raw.assign(alpha_score=day_opt_raw[score_col])
                 open_und_cost = sum(p.total_cost_rmb for p in open_positions if p.product == pos.product)
                 open_port_cost = sum(p.total_cost_rmb for p in open_positions)
                 scale_act = evaluate_scaling_or_roll(
@@ -400,7 +441,7 @@ def run_portfolio_backtest(
                     risk_cfg=cfg.risk,
                     liq_cfg=cfg.liquidity,
                     strat_cfg=cfg.strategy,
-                    slippage_ticks=slip_ticks,
+                    slippage_ticks=slippage_ticks if False else slip_ticks,
                     prev_best_fut=prev_best_fut,
                 )
                 if scale_act is not None:
@@ -547,7 +588,7 @@ def run_portfolio_backtest(
         if day_ret <= -cfg.risk.max_daily_loss_pct:
             pending_watchlist = pd.DataFrame()  # Circuit breaker tripped for next morning
         else:
-            pending_watchlist = filter_and_rank_watchlist(day_opt_df, cfg.liquidity, cfg.strategy)
+            pending_watchlist = filter_and_rank_watchlist(day_opt_raw, cfg.liquidity, cfg.strategy, score_col=score_col)
 
     return _summarize_backtest(cfg, experiment_tag, equity_curve, closed_trades)
 
@@ -677,23 +718,27 @@ def run_all_five_experiment_suites(
     futures_15m: Optional[pd.DataFrame] = None,
     options_15m: Optional[pd.DataFrame] = None,
     oos_split_date: Optional[str] = None,
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None,
+    _index_cache: Optional[dict] = None,
 ) -> dict:
-    """Execute all 5 systematic empirical backtest suites and return structured results."""
+    """Execute systematic empirical backtest suites (including Suite 6 AKShare Fundamental Ablation)."""
     results: dict[str, dict] = {
         "exp1_valuation": {},
         "exp2_grid_9": {},
         "exp3_entry_timing": {},
         "exp4_exit_rules": {},
         "exp5_scaling": {},
+        "exp6_fundamental": {},
         "walk_forward": {},
     }
-    idx_cache = _build_fast_index_cache(fut_feat, enriched_opt, futures_15m, options_15m)
+    idx_cache = _index_cache or _build_fast_index_cache(fut_feat, enriched_opt, futures_15m, options_15m)
 
-    # --- Suite 1: Valuation Model Ablation (M0 vs M1 vs M2 vs M3) ---
-    for m_name in ("M0_Legacy", "M1_SmileOnly", "M2_VRPConeOnly", "M3_DualResonance"):
+    # --- Suite 1: Valuation Model Ablation (M0 vs M1 vs M2 vs M3 vs M4) ---
+    for m_name in ("M0_Legacy", "M1_SmileOnly", "M2_VRPConeOnly", "M3_DualResonance", "M4_TripleResonance"):
         cfg_m = replace(base_cfg, strategy=replace(base_cfg.strategy, valuation_model=m_name))
         results["exp1_valuation"][m_name] = run_portfolio_backtest(
-            fut_feat, enriched_opt, cfg_m, futures_15m, options_15m, experiment_tag=m_name, _index_cache=idx_cache
+            fut_feat, enriched_opt, cfg_m, futures_15m, options_15m, start_date=start_date, end_date=end_date, experiment_tag=m_name, _index_cache=idx_cache
         )
 
     # --- Suite 2: DTE x |Delta| 9-Grid Optimization ---
@@ -708,7 +753,7 @@ def run_all_five_experiment_suites(
                 strategy=replace(base_cfg.strategy, dte_range=dte_rng, abs_delta_range=del_rng, otm_only=otm_flag),
             )
             results["exp2_grid_9"][key] = run_portfolio_backtest(
-                fut_feat, enriched_opt, cfg_g, futures_15m, options_15m, experiment_tag=key, _index_cache=idx_cache
+                fut_feat, enriched_opt, cfg_g, futures_15m, options_15m, start_date=start_date, end_date=end_date, experiment_tag=key, _index_cache=idx_cache
             )
 
     # --- Suite 3: Entry Timing & Volume Resonance Sensitivity ---
@@ -722,7 +767,7 @@ def run_all_five_experiment_suites(
     for label, emode, vratio in entry_variants:
         cfg_e = replace(base_cfg, strategy=replace(base_cfg.strategy, entry_mode=emode, min_volume_ratio=vratio))
         results["exp3_entry_timing"][label] = run_portfolio_backtest(
-            fut_feat, enriched_opt, cfg_e, futures_15m, options_15m, experiment_tag=label, _index_cache=idx_cache
+            fut_feat, enriched_opt, cfg_e, futures_15m, options_15m, start_date=start_date, end_date=end_date, experiment_tag=label, _index_cache=idx_cache
         )
 
     # --- Suite 4: Exit Rules Matrix (Fixed Holding 1..20d vs Composite State Machine) ---
@@ -733,18 +778,32 @@ def run_all_five_experiment_suites(
             strategy=replace(base_cfg.strategy, exit_mode="Fixed_N", fixed_hold_days=h_days, scaling_mode="S0_SingleShot"),
         )
         results["exp4_exit_rules"][tag] = run_portfolio_backtest(
-            fut_feat, enriched_opt, cfg_x, futures_15m, options_15m, experiment_tag=tag, _index_cache=idx_cache
+            fut_feat, enriched_opt, cfg_x, futures_15m, options_15m, start_date=start_date, end_date=end_date, experiment_tag=tag, _index_cache=idx_cache
         )
     cfg_comp_s0 = replace(base_cfg, strategy=replace(base_cfg.strategy, exit_mode="E_Composite", scaling_mode="S0_SingleShot"))
     results["exp4_exit_rules"]["E_Composite"] = run_portfolio_backtest(
-        fut_feat, enriched_opt, cfg_comp_s0, futures_15m, options_15m, experiment_tag="E_Composite", _index_cache=idx_cache
+        fut_feat, enriched_opt, cfg_comp_s0, futures_15m, options_15m, start_date=start_date, end_date=end_date, experiment_tag="E_Composite", _index_cache=idx_cache
     )
 
     # --- Suite 5: Position Scaling & Roll-Up/Down PK (S0 vs S1 vs S2 vs S3) ---
     for s_mode in ("S0_SingleShot", "S1_SplitConfirm", "S2_ProfitPyramid", "S3_ProfitRoll"):
         cfg_s = replace(base_cfg, strategy=replace(base_cfg.strategy, scaling_mode=s_mode, exit_mode="E_Composite"))
         results["exp5_scaling"][s_mode] = run_portfolio_backtest(
-            fut_feat, enriched_opt, cfg_s, futures_15m, options_15m, experiment_tag=s_mode, _index_cache=idx_cache
+            fut_feat, enriched_opt, cfg_s, futures_15m, options_15m, start_date=start_date, end_date=end_date, experiment_tag=s_mode, _index_cache=idx_cache
+        )
+
+    # --- Suite 6: AKShare (>= 1.20.73) Fundamental & Carry Triple-Resonance Ablation ---
+    fund_variants = [
+        ("M3_PureTechSurface", "M3_DualResonance"),
+        ("M4a_Plus_AKShare_Inv", "M4a_InventoryOnly"),
+        ("M4b_Plus_TermCarry", "M4b_CarryOnly"),
+        ("M4c_Plus_OI_Flow", "M4c_OIFlowOnly"),
+        ("M4_TripleResonance", "M4_TripleResonance"),
+    ]
+    for f_label, v_mod in fund_variants:
+        cfg_f = replace(base_cfg, strategy=replace(base_cfg.strategy, valuation_model=v_mod))
+        results["exp6_fundamental"][f_label] = run_portfolio_backtest(
+            fut_feat, enriched_opt, cfg_f, futures_15m, options_15m, start_date=start_date, end_date=end_date, experiment_tag=f_label, _index_cache=idx_cache
         )
 
     # Pick overall champion configuration from empirical Sharpe + Calmar composite rank
@@ -757,12 +816,17 @@ def run_all_five_experiment_suites(
     results["champion_config"] = champion_cfg
 
     # --- Walk-Forward In-Sample vs Out-of-Sample Split Check ---
-    all_dates = idx_cache["all_dates"]
-    split_dt = oos_split_date or all_dates[len(all_dates) * 2 // 3]
+    window_dates = [
+        d for d in idx_cache["all_dates"]
+        if (start_date is None or d >= start_date) and (end_date is None or d <= end_date)
+    ]
+    split_dt = oos_split_date or window_dates[len(window_dates) * 2 // 3]
+    is_end = min(split_dt, end_date) if end_date else split_dt
+    oos_start = max(split_dt, start_date) if start_date else split_dt
     results["walk_forward"]["in_sample"] = run_portfolio_backtest(
-        fut_feat, enriched_opt, champion_cfg, futures_15m, options_15m, end_date=split_dt, experiment_tag=f"IS_<=_{split_dt}", _index_cache=idx_cache
+        fut_feat, enriched_opt, champion_cfg, futures_15m, options_15m, start_date=start_date, end_date=is_end, experiment_tag=f"IS_<=_{split_dt}", _index_cache=idx_cache
     )
     results["walk_forward"]["out_of_sample"] = run_portfolio_backtest(
-        fut_feat, enriched_opt, champion_cfg, futures_15m, options_15m, start_date=split_dt, experiment_tag=f"OOS_>=_{split_dt}", _index_cache=idx_cache
+        fut_feat, enriched_opt, champion_cfg, futures_15m, options_15m, start_date=oos_start, end_date=end_date, experiment_tag=f"OOS_>=_{split_dt}", _index_cache=idx_cache
     )
     return results

@@ -477,6 +477,11 @@ def score_daily_cross_section(
     valid_dual = (df["iv_rank"] <= cfg.max_iv_rank) & (df["vrp_ratio"] <= cfg.max_vrp_ratio) & (df["iv_gap"].fillna(0.0) >= -0.015)
     df["score_M3_DualResonance"] = np.where(valid_dual, dual_raw, -1.0)
 
+    # M4_TripleResonance & Fundamental Ablation Sub-Models (AKShare Inventory + Term Carry + OI Flow)
+    from .fundamental_factors import compute_fundamental_resonance_scores
+
+    df = compute_fundamental_resonance_scores(df, cfg)
+
     score_col = f"score_{cfg.valuation_model}"
     if score_col not in df.columns:
         raise ValueError(f"Unknown valuation_model: {cfg.valuation_model}")
