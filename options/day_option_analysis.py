@@ -62,11 +62,146 @@ if __package__:
     from .calculator import VolCalculator, ImVolCalculator
 else:
     from calculator import VolCalculator, ImVolCalculator
+import sys
+from pathlib import Path
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
 import QuantLib as ql
+import numpy as np
 import pandas as pd
 import concurrent.futures
 import os
 import datetime
+import threading
+
+_DCE_TQ_CACHE_LOCK = threading.Lock()
+_DCE_TQ_CACHE: dict[str, dict[str, pd.DataFrame]] = {}
+
+_DCE_SYMBOL_TO_PROD = {
+    "玉米期权": "c",
+    "豆粕期权": "m",
+    "铁矿石期权": "i",
+    "液化石油气期权": "pg",
+    "聚乙烯期权": "l",
+    "聚氯乙烯期权": "v",
+    "聚丙烯期权": "pp",
+    "棕榈油期权": "p",
+    "黄大豆1号期权": "a",
+    "黄大豆2号期权": "b",
+    "豆油期权": "y",
+    "乙二醇期权": "eg",
+    "苯乙烯期权": "eb",
+    "鸡蛋期权": "jd",
+    "玉米淀粉期权": "cs",
+    "生猪期权": "lh",
+    "原木期权": "lg",
+}
+
+
+def _fetch_all_dce_via_tqsdk(trade_date_yyyymmdd: str) -> dict[str, pd.DataFrame]:
+    """Fallback fetcher via TqSdk + Black-76 Delta when dce.com.cn blocks with HTTP 412."""
+    with _DCE_TQ_CACHE_LOCK:
+        if trade_date_yyyymmdd in _DCE_TQ_CACHE:
+            return _DCE_TQ_CACHE[trade_date_yyyymmdd]
+
+        import time
+        from scipy.special import ndtr
+        from tqsdk import TqApi, TqAuth
+        from utils.credentials import get_tqsdk_credentials
+        from options.quant_system.symbol_mapper import parse_option_symbol
+
+        target_iso = f"{trade_date_yyyymmdd[:4]}-{trade_date_yyyymmdd[4:6]}-{trade_date_yyyymmdd[6:8]}"
+        u, p = get_tqsdk_credentials()
+        api = TqApi(auth=TqAuth(u, p))
+        by_prod: dict[str, list[dict]] = {v: [] for v in _DCE_SYMBOL_TO_PROD.values()}
+        try:
+            dce_opts = [
+                s for s in api.query_quotes(ins_class="OPTION", exchange_id="DCE", expired=False)
+                if (po := parse_option_symbol(s)) and po.product.lower() in by_prod
+            ]
+            # Filter liquid / active contracts via symbol info
+            info_frames = []
+            for i in range(0, len(dce_opts), 200):
+                info_frames.append(api.query_symbol_info(dce_opts[i : i + 200]))
+            info_df = pd.concat(info_frames, ignore_index=True) if info_frames else pd.DataFrame()
+            if not info_df.empty:
+                info_df = info_df.loc[pd.to_numeric(info_df["pre_open_interest"], errors="coerce").fillna(0) >= 10].reset_index(drop=True)
+                opt_syms = info_df["instrument_id"].astype(str).tolist()
+                und_syms = sorted({parse_option_symbol(s).tq_underlying for s in opt_syms if parse_option_symbol(s)})
+
+                all_syms = und_syms + opt_syms
+                quotes = {}
+                for i in range(0, len(all_syms), 300):
+                    batch = all_syms[i : i + 300]
+                    q_list = api.get_quote_list(batch)
+                    api.wait_update(deadline=time.time() + 1.5)
+                    for sym, q in zip(batch, q_list):
+                        quotes[sym] = q
+
+                und_px_map: dict[str, float] = {}
+                for usym in und_syms:
+                    q = quotes.get(usym)
+                    if q is not None:
+                        px = float(q.last_price) if np.isfinite(q.last_price) and q.last_price > 0 else float(q.pre_settlement or q.pre_close or 0.0)
+                        if px > 0:
+                            und_px_map[usym] = px
+
+                ref_dt = pd.to_datetime(target_iso)
+                for _, inf in info_df.iterrows():
+                    sym = str(inf["instrument_id"])
+                    po = parse_option_symbol(sym)
+                    q = quotes.get(sym)
+                    if not po or q is None or po.tq_underlying not in und_px_map:
+                        continue
+                    F = und_px_map[po.tq_underlying]
+                    px = float(q.close) if np.isfinite(q.close) and q.close > 0 else (
+                        float(q.last_price) if np.isfinite(q.last_price) and q.last_price > 0 else float(q.pre_settlement or q.pre_close or 0.0)
+                    )
+                    if not np.isfinite(px) or px <= 0:
+                        continue
+                    exp_ts = float(inf.get("expire_datetime", np.nan))
+                    if not np.isfinite(exp_ts) or exp_ts <= 0:
+                        continue
+                    exp_dt = pd.to_datetime(exp_ts, unit="s")
+                    T = max((exp_dt - ref_dt).days / 365.0, 1.0 / 365.0)
+                    K = float(po.strike)
+                    is_call = po.right == "C"
+                    # Quick Newton/bisection Black-76 IV -> Delta
+                    lo, hi = 0.02, 2.50
+                    r = 0.018
+                    disc = float(np.exp(-r * T))
+                    sign = 1.0 if is_call else -1.0
+                    for _ in range(24):
+                        mid = 0.5 * (lo + hi)
+                        vst = mid * float(np.sqrt(T))
+                        d1 = float(np.log(F / K)) / vst + 0.5 * vst
+                        d2 = d1 - vst
+                        theo = disc * sign * (F * float(ndtr(sign * d1)) - K * float(ndtr(sign * d2)))
+                        if theo > px:
+                            hi = mid
+                        else:
+                            lo = mid
+                    sigma = 0.5 * (lo + hi)
+                    vst = sigma * float(np.sqrt(T))
+                    d1 = float(np.log(F / K)) / vst + 0.5 * vst
+                    delta = disc * (float(ndtr(d1)) if is_call else float(ndtr(d1) - 1.0))
+                    by_prod[po.product.lower()].append({
+                        "商品名称": sym,
+                        "合约名称": po.native_contract,
+                        "收盘价": px,
+                        "结算价": float(q.settlement) if np.isfinite(q.settlement) and q.settlement > 0 else px,
+                        "成交量": int(q.volume) if np.isfinite(q.volume) else 0,
+                        "持仓量": int(q.open_interest) if np.isfinite(q.open_interest) else int(inf.get("pre_open_interest", 0) or 0),
+                        "Delta": round(delta, 4),
+                    })
+        finally:
+            api.close()
+
+        res = {k: pd.DataFrame(rows) for k, rows in by_prod.items()}
+        _DCE_TQ_CACHE[trade_date_yyyymmdd] = res
+        return res
 
 class OptionData:
     market_list = []
@@ -113,29 +248,24 @@ class OptionData:
 
     @staticmethod
     def select_at_the_money(df, option_type):
+        valid_df = df[df["Delta"].notna() & df["收盘价"].notna() & (df["收盘价"] > 0)]
+        if valid_df.empty:
+            return None
         if option_type == ql.Option.Call:
-            # 过滤掉NaN值
-            valid_df = df[df['Delta'].notna()]
-            if valid_df.empty:
-                return None
-            # 使用loc来确保正确的索引对应
-            idx = (valid_df['Delta'] - 0.5).abs().idxmin()
-            at_the_money = valid_df.loc[idx]
-            return at_the_money
+            idx = (valid_df["Delta"] - 0.5).abs().idxmin()
+            return valid_df.loc[idx]
         elif option_type == ql.Option.Put:
-            # 过滤掉NaN值
-            valid_df = df[df['Delta'].notna()]
-            if valid_df.empty:
-                return None
-            # 使用loc来确保正确的索引对应
-            idx = (valid_df['Delta'] + 0.5).abs().idxmin()
-            at_the_money = valid_df.loc[idx]
-            return at_the_money
+            idx = (valid_df["Delta"] + 0.5).abs().idxmin()
+            return valid_df.loc[idx]
 
     def add_pl_ratio(self):
         if self.contract_code is None:
             return None
         con_df = self.select_contract(self.contract_code).copy()
+        if con_df.empty:
+            return None
+        con_df["收盘价"] = pd.to_numeric(con_df["收盘价"], errors="coerce")
+        con_df = con_df[con_df["收盘价"].notna() & (con_df["收盘价"] > 0)].copy()
         if con_df.empty:
             return None
         con_df["pl_ratio"] = 0.0
@@ -148,17 +278,11 @@ class OptionData:
             if call_at_the_money is not None:
                 call_at_the_price = float(call_at_the_money["收盘价"])
                 for index, row in call_df.iterrows():
-                    close_price = row["收盘价"]
-                    try:
-                        pl_ratio = call_at_the_price / close_price
-                    except ZeroDivisionError:
-                        pl_ratio = 0
+                    close_price = float(row["收盘价"])
+                    pl_ratio = call_at_the_price / close_price if close_price > 0 else 0.0
                     con_df.loc[index, "pl_ratio"] = pl_ratio
                     con_df.loc[index, "expected_return"] = row["Delta"] * pl_ratio
-                    if pl_ratio == 0:
-                        con_df.loc[index, "kelly"] = 0
-                    else:
-                        con_df.loc[index, "kelly"] = row["Delta"] - (1 - row["Delta"]) / pl_ratio
+                    con_df.loc[index, "kelly"] = 0.0 if pl_ratio == 0 else (row["Delta"] - (1 - row["Delta"]) / pl_ratio)
 
         put_df = self.select_option(con_df, option_type=ql.Option.Put)
         if not put_df.empty:
@@ -166,53 +290,40 @@ class OptionData:
             if put_at_the_money is not None:
                 put_at_the_price = float(put_at_the_money["收盘价"])
                 for index, row in put_df.iterrows():
-                    close_price = row["收盘价"]
-                    try:
-                        pl_ratio = put_at_the_price / close_price
-                    except ZeroDivisionError:
-                        pl_ratio = 0
+                    close_price = float(row["收盘价"])
+                    pl_ratio = put_at_the_price / close_price if close_price > 0 else 0.0
                     con_df.loc[index, "pl_ratio"] = pl_ratio
                     con_df.loc[index, "expected_return"] = row["Delta"] * pl_ratio
-                    if pl_ratio == 0:
-                        con_df.loc[index, "kelly"] = 0
-                    else:
-                        con_df.loc[index, "kelly"] = row["Delta"] + (1 + row["Delta"]) / pl_ratio
+                    con_df.loc[index, "kelly"] = 0.0 if pl_ratio == 0 else (row["Delta"] + (1 + row["Delta"]) / pl_ratio)
 
         return con_df
 
     @staticmethod
     def select_option(df, option_type):
         if option_type == ql.Option.Call:
-            # 过滤掉NaN值，只选择Delta > 0的行
-            sub_df = df[(df["Delta"].notna()) & (df["Delta"] > 0)]
-            return sub_df
-
+            return df[(df["Delta"].notna()) & (df["Delta"] > 0)]
         elif option_type == ql.Option.Put:
-            # 过滤掉NaN值，只选择Delta < 0的行
-            sub_df = df[(df["Delta"].notna()) & (df["Delta"] < 0)]
-            return sub_df
+            return df[(df["Delta"].notna()) & (df["Delta"] < 0)]
 
     @classmethod
     def traversal(cls, trade_date):
-        # Initialize target as empty DataFrame if it's None
-        if cls.target is None:
-            cls.target = pd.DataFrame()
-            
+        cls.target = pd.DataFrame()
+
         for option in cls.market_list:
             try:
                 data = cls(symbol=option, trade_date=trade_date)
-                
-                # 检查数据是否为空
-                if data.part_1.empty or data.part_2.empty:
+
+                if data._part_1.empty or data._part_2.empty:
                     print(f"警告: {option} 在 {trade_date} 没有数据")
                     continue
-                    
-                for index, row in data.part_2.iterrows():
+
+                for index, row in data._part_2.iterrows():
                     option_name = row["合约系列"]
-                    data.contract_code = option_name
+                    if pd.isna(option_name) or not str(option_name).strip():
+                        continue
+                    data.contract_code = str(option_name).strip()
                     con_df = data.add_pl_ratio()
                     if con_df is not None and not con_df.empty:
-                        # con_df.to_excel(f"{option_name}-{trade_date}.xlsx", index=False)
                         selected_df = con_df[(con_df["expected_return"] < -1) | (con_df["expected_return"] > 1)]
                         if not selected_df.empty:
                             cls.target = pd.concat([cls.target, selected_df], ignore_index=True)
@@ -220,68 +331,78 @@ class OptionData:
                 print(f"处理 {option} 时出错: {e}")
                 continue
 
+    @property
+    def part_1(self):
+        return self._part_1
+
+    @property
+    def part_2(self):
+        return self._part_2
+
 
 class DCEOptionData(OptionData):
     market_list = ["玉米期权", "豆粕期权", "铁矿石期权", "液化石油气期权", "聚乙烯期权", "聚氯乙烯期权",
     "聚丙烯期权", "棕榈油期权", "黄大豆1号期权", "黄大豆2号期权", "豆油期权", "乙二醇期权", "苯乙烯期权",
     "鸡蛋期权", "玉米淀粉期权", "生猪期权", "原木期权"]
+    target = None
     exchange_name = "DCE"
 
     def get_data(self):
-        # 使用新的接口函数
-        self.part_1 = option_hist_dce(self.symbol, self.trade_date)
-        
-        # 检查是否获取到数据
-        if self.part_1.empty:
-            self.part_2 = pd.DataFrame()
-            return self.part_1, self.part_2
-            
-        # 统一列名以保持旧代码兼容性
-        self.part_1.rename(columns={'合约': '合约名称'}, inplace=True)
+        try:
+            self._part_1 = option_hist_dce(symbol=self.symbol, date=self.trade_date)
+        except Exception as exc:
+            if "412" in str(exc) or "反爬虫" in str(exc):
+                prod = _DCE_SYMBOL_TO_PROD.get(self.symbol)
+                tq_map = _fetch_all_dce_via_tqsdk(self.trade_date)
+                self._part_1 = tq_map.get(prod, pd.DataFrame()).copy()
+            else:
+                raise
 
-        # 处理收盘价列
-        if '收盘价' in self.part_1.columns:
-            self.part_1["收盘价"] = pd.to_numeric(self.part_1["收盘价"], errors='coerce')
-        
-        # 处理Delta列
-        if 'Delta' in self.part_1.columns:
-            self.part_1["Delta"] = pd.to_numeric(self.part_1["Delta"], errors='coerce')
+        if self._part_1.empty:
+            self._part_2 = pd.DataFrame()
+            return self._part_1, self._part_2
 
-        # 模拟旧接口的 part_2 (合约系列)
-        self.part_2 = self.part_1["合约名称"].str.extract(r"([a-zA-Z]+[0-9]+)").drop_duplicates()
-        self.part_2.columns = ["合约系列"]
-        self.part_2.reset_index(inplace=True, drop=True)
+        self._part_1.rename(columns={"合约": "合约名称"}, inplace=True)
+        if "收盘价" in self._part_1.columns:
+            self._part_1["收盘价"] = pd.to_numeric(self._part_1["收盘价"], errors="coerce")
+        if "结算价" in self._part_1.columns:
+            settle = pd.to_numeric(self._part_1["结算价"], errors="coerce")
+            self._part_1["收盘价"] = self._part_1["收盘价"].fillna(settle)
+        if "Delta" in self._part_1.columns:
+            self._part_1["Delta"] = pd.to_numeric(self._part_1["Delta"], errors="coerce")
 
-        return self.part_1, self.part_2
+        self._part_2 = self._part_1["合约名称"].str.extract(r"([a-zA-Z]+[0-9]+)").dropna().drop_duplicates()
+        self._part_2.columns = ["合约系列"]
+        self._part_2.reset_index(inplace=True, drop=True)
+        return self._part_1, self._part_2
 
 
 class SHFEOptionData(OptionData):
     market_list = ["原油期权", "铜期权", "天胶期权", "丁二烯橡胶期权", "黄金期权", "白银期权", "铝期权", "锌期权",
-                   "铅期权", "螺纹钢期权", "镍期权", "锡期权", "铸造铝合金期权","氧化铝期权"]
+                   "铅期权", "螺纹钢期权", "镍期权", "锡期权", "铸造铝合金期权", "氧化铝期权"]
     target = None
     exchange_name = "SHFE"
 
     def get_data(self):
-        # 使用新的接口函数
-        self.part_1 = option_hist_shfe(self.symbol, self.trade_date)
-        self.part_2 = option_vol_shfe(self.symbol, self.trade_date)
-        
-        # 检查是否获取到数据
-        if self.part_1.empty:
-            return self.part_1, self.part_2
-            
-        self.part_1.rename(columns={'合约代码': '合约名称', '德尔塔': 'Delta'}, inplace=True)
-        
-        # 处理Delta列
-        if 'Delta' in self.part_1.columns:
-            self.part_1["Delta"] = pd.to_numeric(self.part_1["Delta"], errors='coerce')
-        
-        if not self.part_2.empty and '合约系列' in self.part_2.columns:
-            self.part_2["合约系列"] = self.part_2["合约系列"].str.rstrip()
-            # 移除最后一行 (小计/合计) 如果存在
-            if len(self.part_2) > 0 and self.part_2.iloc[-1]["合约系列"] in ["小计", "合计"]:
-                self.part_2 = self.part_2.drop(self.part_2.index[-1])
-        return self.part_1, self.part_2
+        self._part_1 = option_hist_shfe(symbol=self.symbol, date=self.trade_date)
+        self._part_2 = option_vol_shfe(symbol=self.symbol, date=self.trade_date)
+
+        if self._part_1.empty:
+            return self._part_1, self._part_2
+
+        self._part_1.rename(columns={"合约代码": "合约名称", "德尔塔": "Delta"}, inplace=True)
+        if "收盘价" in self._part_1.columns:
+            self._part_1["收盘价"] = pd.to_numeric(self._part_1["收盘价"], errors="coerce")
+        if "结算价" in self._part_1.columns:
+            settle = pd.to_numeric(self._part_1["结算价"], errors="coerce")
+            self._part_1["收盘价"] = self._part_1["收盘价"].fillna(settle)
+        if "Delta" in self._part_1.columns:
+            self._part_1["Delta"] = pd.to_numeric(self._part_1["Delta"], errors="coerce")
+
+        if not self._part_2.empty and "合约系列" in self._part_2.columns:
+            self._part_2["合约系列"] = self._part_2["合约系列"].astype(str).str.rstrip()
+            self._part_2 = self._part_2[~self._part_2["合约系列"].isin(["小计", "合计"])]
+        return self._part_1, self._part_2
 
 
 class CZCEOptionData(OptionData):
@@ -292,93 +413,105 @@ class CZCEOptionData(OptionData):
     exchange_name = "CZCE"
 
     def get_data(self):
-        # 使用新的接口函数
-        self.part_1 = option_hist_czce(symbol=self.symbol, trade_date=self.trade_date)
-        
-        # 检查是否获取到数据
-        if self.part_1.empty:
-            self.part_2 = pd.DataFrame()
-            return self.part_1, self.part_2
-            
-        self.part_1.columns = [col.rstrip() for col in self.part_1.columns]
-        self.part_1.rename(columns={'合约代码': '合约名称', '今收盘': '收盘价', 'DELTA': 'Delta'}, inplace=True)
-        
-        # 处理Delta列
-        if 'Delta' in self.part_1.columns:
-            self.part_1["Delta"] = pd.to_numeric(self.part_1["Delta"], errors='coerce')
-        
-        # 处理收盘价列
-        if '收盘价' in self.part_1.columns:
-            self.part_1["收盘价"] = pd.to_numeric(self.part_1["收盘价"], errors='coerce')
-        
-        self.part_2 = pd.DataFrame()
-        if '合约名称' in self.part_1.columns:
-            self.part_2["合约系列"] = self.part_1['合约名称'].str.extract(r'([A-Z]+\d+)').drop_duplicates().reset_index(
-                drop=True)
-        return self.part_1, self.part_2
+        try:
+            self._part_1 = option_hist_czce(symbol=self.symbol, date=self.trade_date)
+        except Exception:
+            self._part_1 = pd.DataFrame()
+            self._part_2 = pd.DataFrame()
+            return self._part_1, self._part_2
+
+        if self._part_1 is None or self._part_1.empty:
+            self._part_1 = pd.DataFrame()
+            self._part_2 = pd.DataFrame()
+            return self._part_1, self._part_2
+
+        self._part_1.columns = [col.rstrip() for col in self._part_1.columns]
+        self._part_1.rename(columns={"合约代码": "合约名称", "今收盘": "收盘价", "DELTA": "Delta"}, inplace=True)
+
+        if "Delta" in self._part_1.columns:
+            self._part_1["Delta"] = pd.to_numeric(self._part_1["Delta"], errors="coerce")
+        if "收盘价" in self._part_1.columns:
+            self._part_1["收盘价"] = pd.to_numeric(self._part_1["收盘价"], errors="coerce")
+        if "今结算" in self._part_1.columns:
+            settle = pd.to_numeric(self._part_1["今结算"], errors="coerce")
+            self._part_1["收盘价"] = self._part_1["收盘价"].where(self._part_1["收盘价"] > 0, settle)
+
+        self._part_2 = pd.DataFrame()
+        if "合约名称" in self._part_1.columns:
+            self._part_2["合约系列"] = (
+                self._part_1["合约名称"].astype(str).str.extract(r"([A-Z]+\d+)")[0].dropna().drop_duplicates().reset_index(drop=True)
+            )
+        return self._part_1, self._part_2
 
 
 class GFEXOptionData(OptionData):
-    market_list = ["工业硅", "碳酸锂","多晶硅"]
+    market_list = ["工业硅", "碳酸锂", "多晶硅"]
     target = None
     exchange_name = "GFEX"
 
     def get_data(self):
-        # 使用新的接口函数
-        self.part_1 = option_hist_gfex(symbol=self.symbol, trade_date=self.trade_date)
-        self.part_2 = option_vol_gfex(symbol=self.symbol, trade_date=self.trade_date)
-        
-        # 检查是否获取到数据
-        if self.part_1 is None:
-            self.part_1 = pd.DataFrame()
-        if self.part_2 is None:
-            self.part_2 = pd.DataFrame()
-            
-        # 处理Delta列
-        if not self.part_1.empty and 'Delta' in self.part_1.columns:
-            self.part_1["Delta"] = pd.to_numeric(self.part_1["Delta"], errors='coerce')
-        return self.part_1, self.part_2
+        self._part_1 = option_hist_gfex(symbol=self.symbol, date=self.trade_date)
+        self._part_2 = option_vol_gfex(symbol=self.symbol, date=self.trade_date)
+
+        if self._part_1 is None:
+            self._part_1 = pd.DataFrame()
+        if self._part_2 is None:
+            self._part_2 = pd.DataFrame()
+
+        if not self._part_1.empty:
+            if "收盘价" in self._part_1.columns:
+                self._part_1["收盘价"] = pd.to_numeric(self._part_1["收盘价"], errors="coerce")
+            if "结算价" in self._part_1.columns:
+                settle = pd.to_numeric(self._part_1["结算价"], errors="coerce")
+                self._part_1["收盘价"] = self._part_1["收盘价"].fillna(settle)
+            if "Delta" in self._part_1.columns:
+                self._part_1["Delta"] = pd.to_numeric(self._part_1["Delta"], errors="coerce")
+        return self._part_1, self._part_2
 
 
-# 模拟从不同交易所获取期权数据的函数
 def fetch_data_from_exchange(exchange, trade_date):
     print(f"Fetching data from {exchange.exchange_name}...")
-
     exchange.traversal(trade_date=trade_date)
-    # 模拟数据获取延迟
     return exchange.target, exchange.exchange_name
 
 
-# 获取三个交易所的数据
-def fetch_all_data():
-    # 获取不晚于今天的最新交易日；日行情发布后可分析当天数据
-    try:
-        trade_date_df = ak.tool_trade_date_hist_sina()
-        last_trade_date = trade_date_df[trade_date_df["trade_date"] <= datetime.date.today()].iloc[-1]["trade_date"].strftime("%Y%m%d")
-    except Exception as e:
-        print(f"获取交易日历失败: {e}，将使用今天日期作为后备")
-        last_trade_date = datetime.date.today().strftime("%Y%m%d")
+def _resolve_latest_published_trade_date() -> str:
+    """Return latest trading day whose EOD option settlement tables are published (< today before 16:00 CST)."""
+    now = datetime.datetime.now()
+    cutoff_date = now.date() if now.hour >= 16 else (now.date() - datetime.timedelta(days=1))
+    cal_fn = getattr(ak, "calendar_trade_date_hist_sina", None) or getattr(ak, "tool_trade_date_hist_sina", None)
+    if cal_fn is not None:
+        trade_date_df = cal_fn()
+        col = "trade_date" if "trade_date" in trade_date_df.columns else trade_date_df.columns[0]
+        dates = pd.to_datetime(trade_date_df[col]).dt.date
+        valid = dates[dates <= cutoff_date]
+        if not valid.empty:
+            return valid.iloc[-1].strftime("%Y%m%d")
+    return cutoff_date.strftime("%Y%m%d")
 
-    print(f"设定分析日期为最近交易日: {last_trade_date}")
+
+def fetch_all_data():
+    try:
+        last_trade_date = _resolve_latest_published_trade_date()
+    except Exception as e:
+        print(f"获取交易日历失败: {e}，将使用上一自然日作为后备")
+        last_trade_date = (datetime.date.today() - datetime.timedelta(days=1)).strftime("%Y%m%d")
+
+    print(f"设定分析日期为最近已发布日终行情的交易日: {last_trade_date}")
 
     exchanges = [SHFEOptionData, CZCEOptionData, DCEOptionData, GFEXOptionData]
     trade_dates = [last_trade_date for _ in range(len(exchanges))]
-    
-    # 使用绝对路径
 
     data_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "data")
-    
-    # 确保数据目录存在
     os.makedirs(data_dir, exist_ok=True)
-    
+
     with concurrent.futures.ThreadPoolExecutor() as executor:
         results = executor.map(fetch_data_from_exchange, exchanges, trade_dates)
 
     for result in results:
         print(result[0])
         output_path = os.path.join(data_dir, f"{result[1]}_{trade_dates[0]}.xlsx")
-        
-        # Check if result[0] is not None and not empty before saving
+
         if result[0] is not None and not result[0].empty:
             result[0].to_excel(output_path)
             print(f"数据已保存到: {output_path}")

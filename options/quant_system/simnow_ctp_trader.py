@@ -13,6 +13,7 @@ import json
 import os
 from pathlib import Path
 import signal
+import threading
 import time
 from typing import Any, Optional
 from zoneinfo import ZoneInfo
@@ -49,10 +50,43 @@ __all__ = [
     "Live15mBarAggregator",
     "SimNowOptionStrategyExt",
     "canonicalize_ctpbee_symbol",
+    "normalize_ctp_direction",
+    "normalize_ctp_offset",
+    "normalize_ctp_order_id",
     "prewarm_underlying_15m_stats",
     "run_simnow_ctp_service",
     "verify_simnow_only_interlock",
 ]
+
+
+def normalize_ctp_order_id(raw_oid: Any) -> str:
+    """Strip ctpbee gateway prefix (e.g. 'ctp.1_-658809168_1' -> '1_-658809168_1') for CancelRequest & OrderData."""
+    s = str(raw_oid or "").strip()
+    if "." in s:
+        prefix, rest = s.split(".", 1)
+        if prefix and rest:
+            return rest
+    return s
+
+
+def normalize_ctp_direction(raw_dir: Any) -> str:
+    """Normalize ctpbee Direction enum / Chinese value / string into 'BUY' or 'SELL'."""
+    name = str(getattr(raw_dir, "name", raw_dir or "")).upper()
+    val = str(getattr(raw_dir, "value", raw_dir or "")).upper()
+    if "LONG" in name or "BUY" in name or "多" in val or "LONG" in val or "BUY" in val:
+        return "BUY"
+    return "SELL"
+
+
+def normalize_ctp_offset(raw_offset: Any) -> str:
+    """Normalize ctpbee Offset enum / Chinese value / string into 'OPEN', 'CLOSETODAY', or 'CLOSE'."""
+    name = str(getattr(raw_offset, "name", raw_offset or "")).upper()
+    val = str(getattr(raw_offset, "value", raw_offset or "")).upper()
+    if "OPEN" in name or "开" in val:
+        return "OPEN"
+    if "CLOSETODAY" in name or "平今" in val:
+        return "CLOSETODAY"
+    return "CLOSE"
 
 
 def verify_simnow_only_interlock(ctp_env: str, conn_info: dict) -> None:
@@ -134,11 +168,11 @@ class SimNowOptionStrategyExt(CtpbeeApi):
         state_dir: Path = DEFAULT_STATE_DIR,
         ctp_env: str = "simnow",
     ) -> None:
-        super().__init__(name)
+        state_dir.mkdir(parents=True, exist_ok=True)
+        super().__init__(name, cache_path=str(state_dir))
         self.cfg = cfg
         self.ctp_env = ctp_env
         self.state_dir = state_dir
-        self.state_dir.mkdir(parents=True, exist_ok=True)
 
         exec_cfg = ExecutionConfig(
             gateway_type="ctpbee",
@@ -166,6 +200,10 @@ class SimNowOptionStrategyExt(CtpbeeApi):
         self.orders_sent: int = 0
         self.trades_filled: int = 0
         self.last_heartbeat_ts: float = 0.0
+        self._lock = threading.RLock()
+        self._submitted_order_ids: set[str] = set()
+        self._terminal_orders: dict[str, str] = {}
+        self._seen_trade_keys: set[str] = set()
 
         self.status_file = self.state_dir / "simnow_live_status.json"
         self.events_file = self.state_dir / "simnow_events.jsonl"
@@ -186,6 +224,9 @@ class SimNowOptionStrategyExt(CtpbeeApi):
             f.write(json.dumps(rec, ensure_ascii=False) + "\n")
 
     def _persist_status(self) -> None:
+        with self._lock:
+            active_orders_snap = {k: dict(v) for k, v in self.active_orders.items()}
+            broker_pos_snap = {k: dict(v) for k, v in self.broker_positions.items()}
         snap = {
             "updated_at": datetime.now(SH_TZ).isoformat(),
             "ctp_env": self.ctp_env,
@@ -200,9 +241,9 @@ class SimNowOptionStrategyExt(CtpbeeApi):
             "orders_sent": self.orders_sent,
             "trades_filled": self.trades_filled,
             "latest_quotes": self.engine.latest_ticks,
-            "broker_positions": self.broker_positions,
+            "broker_positions": broker_pos_snap,
             "watchlist_armed": self.engine.watchlist_status_rows(),
-            "active_orders": self.active_orders,
+            "active_orders": active_orders_snap,
         }
         tmp = self.status_file.with_suffix(".tmp")
         tmp.write_text(json.dumps(snap, indent=2, ensure_ascii=False), encoding="utf-8")
@@ -239,21 +280,27 @@ class SimNowOptionStrategyExt(CtpbeeApi):
         yd_vol = int(getattr(position, "yd_volume", 0) or 0)
         sym = canonicalize_ctpbee_symbol(str(position.local_symbol))
         avg_px = clean_market_price(getattr(position, "open_price", 0.0)) or clean_market_price(getattr(position, "price", 0.0))
-        if "LONG" in str(position.direction).upper():
+        if normalize_ctp_direction(getattr(position, "direction", "")) == "BUY":
             self.engine.sync_broker_long_position(sym, vol, yd_vol, avg_price=avg_px)
+            with self._lock:
+                if vol > 0:
+                    self.broker_positions[sym] = {
+                        "local_symbol": sym,
+                        "volume": vol,
+                        "yd_volume": yd_vol,
+                        "price": avg_px,
+                    }
+                else:
+                    self.broker_positions.pop(sym, None)
             if vol > 0:
-                self.broker_positions[sym] = {
-                    "local_symbol": sym,
-                    "volume": vol,
-                    "yd_volume": yd_vol,
-                    "price": avg_px,
-                }
                 for target_sym in list(self.subscribe_targets):
-                    if self.inited and target_sym not in self.subscribed_symbols:
-                        self.action.subscribe(target_sym)
-                        self.subscribed_symbols.add(target_sym)
-            else:
-                self.broker_positions.pop(sym, None)
+                    if target_sym not in self.subscribed_symbols:
+                        try:
+                            self.action.subscribe(target_sym)
+                            self.subscribed_symbols.add(target_sym)
+                        except Exception:
+                            pass
+            self._persist_status()
 
     def on_tick(self, tick: TickData) -> None:
         self.ticks_received += 1
@@ -285,60 +332,170 @@ class SimNowOptionStrategyExt(CtpbeeApi):
         if not po:
             return None
         req = self.ctp_gw.build_ctpbee_order_request(intent)
-        order_id = str(self.action.send_order(req))
-        self.orders_sent += 1
-        self.active_orders[order_id] = {
-            "order_id": order_id,
-            "local_symbol": po.ctpbee_symbol,
-            "symbol": po.native_contract,
-            "exchange": po.exchange,
-            "direction": intent.direction,
-            "offset": intent.offset,
-            "qty": intent.qty,
-            "price": intent.limit_price,
-            "submitted_ts": time.time(),
-            "status": "SUBMITTED",
-            "reason": intent.reason,
-        }
-        self._log_event("ORDER_SUBMITTED_SIMNOW", self.active_orders[order_id])
+        raw_order_id = self.action.send_order(req)
+        order_id = normalize_ctp_order_id(raw_order_id)
+        if not order_id:
+            return None
+
+        with self._lock:
+            self.orders_sent += 1
+            self._submitted_order_ids.add(order_id)
+            meta: dict[str, Any] = {
+                "order_id": order_id,
+                "local_order_id": str(raw_order_id),
+                "local_symbol": po.ctpbee_symbol,
+                "symbol": po.native_contract,
+                "exchange": po.exchange,
+                "direction": intent.direction,
+                "offset": intent.offset,
+                "qty": intent.qty,
+                "traded_qty": 0,
+                "price": intent.limit_price,
+                "submitted_ts": time.time(),
+                "status": "SUBMITTED",
+                "reason": intent.reason,
+            }
+            self._log_event("ORDER_SUBMITTED_SIMNOW", meta)
+            term_st = self._terminal_orders.get(order_id)
+            if term_st is not None:
+                meta["status"] = term_st
+                if term_st in ("CANCELLED", "REJECTED"):
+                    self.engine.clear_pending_exit(po.ctpbee_symbol)
+                self._log_event("ORDER_TERMINAL", {"order_id": order_id, "final_status": term_st, "local_symbol": po.ctpbee_symbol})
+            else:
+                self.active_orders[order_id] = meta
         return order_id
 
     def _check_stale_orders(self) -> None:
         now = time.time()
-        for oid, meta in list(self.active_orders.items()):
-            if meta.get("status") in ("SUBMITTED", "NOTTRADED", "PARTTRADED") and not meta.get("cancel_sent"):
-                if now - float(meta["submitted_ts"]) >= self.cfg.execution.stale_order_timeout_sec:
-                    ex_enum = getattr(Exchange, meta["exchange"])
-                    self.action.cancel_order(CancelRequest(order_id=oid, symbol=meta["symbol"], exchange=ex_enum))
-                    meta["cancel_sent"] = True
-                    self._log_event("STALE_ORDER_CANCEL_REQUESTED", {"order_id": oid, "local_symbol": meta["local_symbol"]})
+        to_cancel: list[tuple[str, dict[str, Any]]] = []
+        with self._lock:
+            for oid, meta in list(self.active_orders.items()):
+                if meta.get("status") in ("SUBMITTING", "SUBMITTED", "NOTTRADED", "PARTTRADED") and not meta.get("cancel_sent"):
+                    if now - float(meta["submitted_ts"]) >= self.cfg.execution.stale_order_timeout_sec:
+                        meta["cancel_sent"] = True
+                        to_cancel.append((oid, dict(meta)))
+
+        for oid, meta in to_cancel:
+            clean_oid = normalize_ctp_order_id(oid)
+            try:
+                parts = clean_oid.split("_")
+                if len(parts) != 3:
+                    raise ValueError(f"Unexpected CTP order_id format: {clean_oid!r}")
+                int(parts[0])
+                int(parts[1])
+                ex_enum = getattr(Exchange, meta["exchange"])
+                self.action.cancel_order(CancelRequest(order_id=clean_oid, symbol=meta["symbol"], exchange=ex_enum))
+                self._log_event("STALE_ORDER_CANCEL_REQUESTED", {"order_id": clean_oid, "local_symbol": meta["local_symbol"]})
+            except Exception as exc:
+                self._log_event(
+                    "STALE_ORDER_CANCEL_FAILED",
+                    {"order_id": clean_oid, "local_symbol": meta["local_symbol"], "error": str(exc)},
+                )
 
     def on_order(self, order: OrderData) -> None:
-        oid = str(order.order_id)
+        oid = normalize_ctp_order_id(getattr(order, "order_id", "") or getattr(order, "local_order_id", ""))
+        if not oid:
+            return
         st_name = order.status.name if hasattr(order.status, "name") else str(order.status)
-        if oid in self.active_orders:
-            self.active_orders[oid]["status"] = st_name
-            if order.status in (Status.ALLTRADED, Status.CANCELLED, Status.REJECTED):
-                done = self.active_orders.pop(oid)
-                if order.status in (Status.CANCELLED, Status.REJECTED):
-                    self.engine.clear_pending_exit(done["local_symbol"])
-                self._log_event("ORDER_TERMINAL", {"order_id": oid, "final_status": st_name, "local_symbol": done["local_symbol"]})
-        self._persist_status()
+        is_terminal = order.status in (Status.ALLTRADED, Status.CANCELLED, Status.REJECTED) or st_name in (
+            "ALLTRADED",
+            "CANCELLED",
+            "REJECTED",
+        )
+        is_local = bool(getattr(order, "is_local", True))
+        should_persist = False
+
+        with self._lock:
+            if is_terminal and (is_local or oid in self._submitted_order_ids or oid in self.active_orders):
+                self._terminal_orders[oid] = st_name
+                if len(self._terminal_orders) > 1000:
+                    oldest_key = next(iter(self._terminal_orders))
+                    self._terminal_orders.pop(oldest_key, None)
+
+            if oid in self.active_orders:
+                should_persist = True
+                self.active_orders[oid]["status"] = st_name
+                traded = int(getattr(order, "traded", 0) or 0)
+                if traded > 0:
+                    self.active_orders[oid]["traded_qty"] = traded
+                if is_terminal:
+                    done = self.active_orders.pop(oid)
+                    if order.status in (Status.CANCELLED, Status.REJECTED) or st_name in ("CANCELLED", "REJECTED"):
+                        self.engine.clear_pending_exit(done["local_symbol"])
+                    self._log_event("ORDER_TERMINAL", {"order_id": oid, "final_status": st_name, "local_symbol": done["local_symbol"]})
+
+        if should_persist or self.inited:
+            self._persist_status()
 
     def on_trade(self, trade: TradeData) -> None:
-        self.trades_filled += 1
-        direction = "BUY" if "LONG" in str(trade.direction).upper() else "SELL"
-        fill = FillEvent(
-            symbol=str(trade.local_symbol),
-            direction=direction,
-            offset=str(trade.offset).upper(),
-            price=clean_market_price(trade.price),
-            qty=int(trade.volume or 0),
-            trade_id=str(trade.trade_id),
+        oid = normalize_ctp_order_id(getattr(trade, "order_id", "") or getattr(trade, "local_order_id", ""))
+        raw_tid = (
+            getattr(trade, "tradeid", None)
+            or getattr(trade, "trade_id", None)
+            or getattr(trade, "local_trade_id", "")
         )
-        self.engine.on_fill(fill)
+        trade_id = str(raw_tid or "").strip()
+        raw_sym = getattr(trade, "local_symbol", "") or f"{getattr(trade, 'symbol', '')}.{getattr(getattr(trade, 'exchange', ''), 'value', getattr(trade, 'exchange', ''))}"
+        sym = canonicalize_ctpbee_symbol(str(raw_sym))
+        direction = normalize_ctp_direction(getattr(trade, "direction", ""))
+        offset = normalize_ctp_offset(getattr(trade, "offset", ""))
+        price = clean_market_price(getattr(trade, "price", 0.0))
+        qty = int(getattr(trade, "volume", 0) or 0)
+        if not sym or qty <= 0 or price <= 0:
+            return
+
+        trade_key = f"{sym}|{trade_id or oid}|{direction}|{offset}|{qty}|{price}"
+        is_own_trade = bool(getattr(trade, "is_local", True))
+
+        with self._lock:
+            if trade_key in self._seen_trade_keys:
+                return
+            self._seen_trade_keys.add(trade_key)
+            if oid and (oid in self._submitted_order_ids or oid in self.active_orders):
+                is_own_trade = True
+            if not is_own_trade:
+                # Replayed prior-session trade on CTP THOST_TERT_RESTART login/reconnect;
+                # open holdings from prior sessions are synced authoritatively via on_position().
+                return
+
+            self.trades_filled += 1
+            if oid in self.active_orders:
+                new_traded = int(self.active_orders[oid].get("traded_qty", 0)) + qty
+                self.active_orders[oid]["traded_qty"] = new_traded
+                if new_traded >= int(self.active_orders[oid].get("qty", 0)):
+                    done = self.active_orders.pop(oid)
+                    self._terminal_orders[oid] = "ALLTRADED"
+                    self._log_event("ORDER_TERMINAL", {"order_id": oid, "final_status": "ALLTRADED", "local_symbol": done["local_symbol"]})
+
+        fill = FillEvent(
+            symbol=sym,
+            direction=direction,
+            offset=offset,
+            price=price,
+            qty=qty,
+            trade_id=trade_id,
+        )
+        pos = self.engine.on_fill(fill)
+        with self._lock:
+            if pos is not None and pos.qty > 0:
+                self.broker_positions[sym] = {
+                    "local_symbol": sym,
+                    "volume": int(pos.qty),
+                    "yd_volume": int(self.engine.yd_long_positions.get(sym, 0)),
+                    "price": round(float(pos.avg_entry_price), 4),
+                }
+            elif direction == "SELL":
+                self.broker_positions.pop(sym, None)
+
+        try:
+            self.action.query_position()
+        except Exception:
+            pass
+
         self._log_event("TRADE_FILLED_SIMNOW", {
-            "local_symbol": canonicalize_ctpbee_symbol(fill.symbol),
+            "order_id": oid,
+            "local_symbol": sym,
             "direction": fill.direction,
             "offset": fill.offset,
             "price": fill.price,
@@ -399,22 +556,39 @@ def run_simnow_ctp_service(
     app.start(log_output=True)
     t0 = time.time()
     eager_sub_done = False
+    last_pos_query_ts = 0.0
     try:
         while not stop_flag["stop"]:
             time.sleep(1.0)
-            if not eager_sub_done and (time.time() - t0) >= 6.0 and getattr(app.market, "login_status", True):
-                for sym in list(ext.subscribe_targets):
+            now_ts = time.time()
+            trader = getattr(app, "trader", None)
+            if trader is not None and getattr(trader, "contract_required", False):
+                pos_ready = bool(getattr(trader, "position_required", False))
+                need_initial_pos = (not pos_ready) and (now_ts - last_pos_query_ts >= 1.3)
+                need_periodic_pos = pos_ready and ext.inited and (now_ts - last_pos_query_ts >= 60.0)
+                if need_initial_pos or need_periodic_pos:
                     try:
-                        app.action.subscribe(sym)
-                        ext.subscribed_symbols.add(sym)
+                        app.action.query_position()
                     except Exception:
                         pass
-                eager_sub_done = True
+                    last_pos_query_ts = now_ts
+
+            if (now_ts - t0) >= 6.0 and getattr(app.market, "login_status", True):
+                missing_subs = [s for s in list(ext.subscribe_targets) if s not in ext.subscribed_symbols]
+                if not eager_sub_done or missing_subs:
+                    targets = list(ext.subscribe_targets) if not eager_sub_done else missing_subs
+                    for sym in targets:
+                        try:
+                            app.action.subscribe(sym)
+                            ext.subscribed_symbols.add(sym)
+                        except Exception:
+                            pass
+                    eager_sub_done = True
+                    ext._persist_status()
+            if now_ts - ext.last_heartbeat_ts >= 15.0:
+                ext.last_heartbeat_ts = now_ts
                 ext._persist_status()
-            if time.time() - ext.last_heartbeat_ts >= 15.0:
-                ext.last_heartbeat_ts = time.time()
-                ext._persist_status()
-            if duration_seconds > 0 and (time.time() - t0) >= duration_seconds:
+            if duration_seconds > 0 and (now_ts - t0) >= duration_seconds:
                 break
     finally:
         ext._persist_status()

@@ -378,6 +378,213 @@ class TestQuantOptionSystem(unittest.TestCase):
             self.assertGreater(float(scored.iloc[0]["score_M4_TripleResonance"]), 0.40)
             self.assertEqual(float(scored.iloc[1]["score_M4_TripleResonance"]), -1.0)
 
+    def test_simnow_order_id_prefix_cancel_and_tradedata_lifecycle(self) -> None:
+        from datetime import datetime
+        import time
+        from zoneinfo import ZoneInfo
+        from ctpbee.constant import Direction, Exchange, Offset, OrderData, Status, TradeData
+        from options.quant_system.session_launcher import compute_session_duration_sec
+        from options.quant_system.simnow_ctp_trader import SimNowOptionStrategyExt, normalize_ctp_order_id
+
+        self.assertEqual(normalize_ctp_order_id("ctp.1_-658809168_1"), "1_-658809168_1")
+        self.assertEqual(normalize_ctp_order_id("1_-658809168_1"), "1_-658809168_1")
+
+        # Verify dynamic duration targets exact session close (+2m buffer) for morning, afternoon, and night
+        tz = ZoneInfo("Asia/Shanghai")
+        self.assertEqual(compute_session_duration_sec("morning", datetime(2026, 12, 15, 8, 50, 0, tzinfo=tz)), 9720)
+        self.assertEqual(compute_session_duration_sec("morning", datetime(2026, 12, 15, 9, 32, 0, tzinfo=tz)), 7200)
+        self.assertEqual(compute_session_duration_sec("afternoon", datetime(2026, 12, 15, 13, 20, 0, tzinfo=tz)), 6120)
+        self.assertEqual(compute_session_duration_sec("afternoon", datetime(2026, 12, 15, 14, 2, 0, tzinfo=tz)), 3600)
+        self.assertEqual(compute_session_duration_sec("night", datetime(2026, 12, 14, 20, 50, 0, tzinfo=tz)), 20520)
+        self.assertEqual(compute_session_duration_sec("night", datetime(2026, 12, 14, 22, 2, 0, tzinfo=tz)), 16200)
+        self.assertEqual(compute_session_duration_sec("night", datetime(2026, 12, 15, 0, 32, 0, tzinfo=tz)), 7200)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ext = SimNowOptionStrategyExt(
+                name="test_simnow_ext",
+                cfg=SystemConfig(),
+                watchlist=[],
+                prewarm_stats={},
+                state_dir=Path(tmp),
+                ctp_env="simnow",
+            )
+
+            sent_reqs = []
+            cancel_reqs = []
+
+            class _FakeAction:
+                def send_order(self, req):
+                    sent_reqs.append(req)
+                    # Real ctpbee returns local_order_id with 'ctp.' prefix!
+                    return "ctp.1_-658809168_1"
+
+                def cancel_order(self, req):
+                    # Emulate exact ctpbee/interface/ctp/td_api.py:534-539 parsing
+                    frontid, sessionid, order_ref = req.order_id.split("_")
+                    int(frontid)
+                    int(sessionid)
+                    assert order_ref == "1"
+                    cancel_reqs.append(req)
+                    return 0
+
+                def query_position(self):
+                    return 0
+
+                def subscribe(self, sym):
+                    return 0
+
+            fake_action = _FakeAction()
+            ext.app = type("_App", (), {"action": fake_action})()
+
+            intent = OrderIntent(
+                intent_id="open-al-1",
+                symbol="SHFE.al2702P18900",
+                direction="BUY",
+                offset="OPEN",
+                qty=1,
+                limit_price=674.0,
+                option_tick=1.0,
+                multiplier=5.0,
+                reason="15m_Breakout_RelVol_5.86",
+            )
+            oid = ext._submit_ctp_intent(intent)
+            self.assertEqual(oid, "1_-658809168_1")
+            self.assertIn("1_-658809168_1", ext.active_orders)
+
+            # Force stale timeout and verify CancelRequest parses frontid/sessionid cleanly without 'ctp.1' ValueError!
+            ext.active_orders["1_-658809168_1"]["submitted_ts"] = time.time() - 30.0
+            ext._check_stale_orders()
+            self.assertEqual(len(cancel_reqs), 1)
+            self.assertEqual(cancel_reqs[0].order_id, "1_-658809168_1")
+            # Second tick must NOT re-send cancel
+            ext._check_stale_orders()
+            self.assertEqual(len(cancel_reqs), 1)
+
+            # Real ctpbee TradeData uses `tradeid` (no underscore), Direction.LONG, Offset.OPEN
+            real_trade = TradeData(
+                symbol="al2702P18900",
+                exchange=Exchange.SHFE,
+                order_id="1_-658809168_1",
+                tradeid="98765",
+                direction=Direction.LONG,
+                offset=Offset.OPEN,
+                price=674.0,
+                volume=1,
+                time="21:15:04",
+                is_local=True,
+                gateway_name="ctp",
+            )
+            ext.on_trade(real_trade)
+            self.assertEqual(ext.trades_filled, 1)
+            self.assertNotIn("1_-658809168_1", ext.active_orders)
+            self.assertIn("al2702P18900.SHFE", ext.engine.managed_positions)
+            self.assertEqual(ext.engine.managed_positions["al2702P18900.SHFE"].qty, 1)
+            self.assertIn("al2702P18900.SHFE", ext.broker_positions)
+
+            # Replayed historical trade from another session (is_local=False, unknown order_id) must NOT double-count qty!
+            replayed_prior_trade = TradeData(
+                symbol="al2702P18900",
+                exchange=Exchange.SHFE,
+                order_id="2_-111111_9",
+                tradeid="55555",
+                direction=Direction.LONG,
+                offset=Offset.OPEN,
+                price=674.0,
+                volume=1,
+                time="20:55:00",
+                is_local=False,
+                gateway_name="ctp",
+            )
+            ext.on_trade(replayed_prior_trade)
+            self.assertEqual(ext.trades_filled, 1)
+            self.assertEqual(ext.engine.managed_positions["al2702P18900.SHFE"].qty, 1)
+
+            # Verify exit order CANCELLED clears pending_exit_symbols via OrderData(order_id without 'ctp.')
+            ext.engine.pending_exit_symbols.add("al2702P18900.SHFE")
+            fake_action.send_order = lambda req: "ctp.1_-658809168_2"
+            exit_intent = OrderIntent(
+                intent_id="exit-al-1",
+                symbol="SHFE.al2702P18900",
+                direction="SELL",
+                offset="CLOSETODAY",
+                qty=1,
+                limit_price=720.0,
+                option_tick=1.0,
+                multiplier=5.0,
+                reason="EXIT_TP",
+            )
+            oid2 = ext._submit_ctp_intent(exit_intent)
+            self.assertEqual(oid2, "1_-658809168_2")
+            cancel_ord = OrderData(
+                symbol="al2702P18900",
+                exchange=Exchange.SHFE,
+                order_id="1_-658809168_2",
+                direction=Direction.SHORT,
+                offset=Offset.CLOSETODAY,
+                price=720.0,
+                volume=1,
+                traded=0,
+                status=Status.CANCELLED,
+                gateway_name="ctp",
+            )
+            ext.on_order(cancel_ord)
+            self.assertNotIn("1_-658809168_2", ext.active_orders)
+            self.assertNotIn("al2702P18900.SHFE", ext.engine.pending_exit_symbols)
+
+            # Verify pre-init on_position persists broker_positions and subscribes recovered symbols immediately
+            from ctpbee.constant import PositionData
+            rec_pos = PositionData(
+                symbol="cu2702P74000",
+                exchange=Exchange.SHFE,
+                direction=Direction.LONG,
+                volume=2,
+                yd_volume=2,
+                open_price=820.0,
+                gateway_name="ctp",
+            )
+            ext.on_position(rec_pos)
+            self.assertIn("cu2702P74000.SHFE", ext.broker_positions)
+            self.assertIn("cu2702P74000.SHFE", ext.subscribed_symbols)
+            self.assertIn("cu2702.SHFE", ext.subscribed_symbols)
+
+    def test_morning_watchlist_snapshot_aligns_night_close_without_distorting_daily_atr(self) -> None:
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+        from options.quant_system.live_runner import build_live_futures_snapshot
+
+        tz = ZoneInfo("Asia/Shanghai")
+        fut_feat = pd.DataFrame([
+            # Night-traded AG: completed Monday 15:00 bar @ 10300, then night 02:30 drop to 10050 (low 10020)
+            {
+                "trade_date": "2026-12-14", "exchange": "SHFE", "underlying_contract": "ag2702",
+                "fut_ref_price": 10300.0, "open": 10350.0, "high": 10400.0, "low": 10220.0,
+                "atr_14": 240.0, "ema_slow": 10450.0, "fut_vol_ratio": 1.45,
+            },
+            {
+                "trade_date": "2026-12-15", "exchange": "SHFE", "underlying_contract": "ag2702",
+                "fut_ref_price": 10050.0, "open": 10280.0, "high": 10290.0, "low": 10020.0,
+                "atr_14": 190.0, "ema_slow": 10410.0, "fut_vol_ratio": 0.35,  # partial-day volume
+            },
+            # Daytime-only AP: only Monday 15:00 completed bar exists
+            {
+                "trade_date": "2026-12-14", "exchange": "CZCE", "underlying_contract": "AP705",
+                "fut_ref_price": 7800.0, "open": 7760.0, "high": 7840.0, "low": 7720.0,
+                "atr_14": 110.0, "ema_slow": 7700.0, "fut_vol_ratio": 1.20,
+            },
+        ])
+        snap = build_live_futures_snapshot(fut_feat, datetime(2026, 12, 15, 8, 50, 0, tzinfo=tz))
+        ag = snap.loc[snap["underlying_contract"] == "ag2702"].iloc[0]
+        ap = snap.loc[snap["underlying_contract"] == "AP705"].iloc[0]
+
+        # AG must keep completed daily ATR & vol_ratio from 2026-12-14, while aligning ref_price & low to 02:30 night close!
+        self.assertAlmostEqual(float(ag["atr_14"]), 240.0)
+        self.assertAlmostEqual(float(ag["fut_vol_ratio"]), 1.45)
+        self.assertAlmostEqual(float(ag["fut_ref_price"]), 10050.0)
+        self.assertAlmostEqual(float(ag["low"]), 10020.0)
+        self.assertAlmostEqual(float(ag["high"]), 10400.0)
+        # Daytime-only AP stays untouched
+        self.assertAlmostEqual(float(ap["fut_ref_price"]), 7800.0)
+
 
 if __name__ == "__main__":
     unittest.main()

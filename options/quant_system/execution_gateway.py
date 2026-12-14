@@ -267,16 +267,20 @@ class CtpbeeGateway:
             offset=off_enum,
         )
 
-    def probe_connection_and_account(self, timeout_sec: float = 6.0) -> dict:
+    def probe_connection_and_account(self, timeout_sec: float = 10.0) -> dict:
         """Read-only probe of CTP TD/MD login & account readiness via `utils.credentials`."""
         from ctpbee import CtpBee, CtpbeeApi
 
         conn_info = get_ctpbee_connect_info(self.ctp_env)
-        state = {"connected": False, "contracts_seen": 0, "account_ready": False, "balance": None}
+        state = {"connected": False, "inited": False, "contracts_seen": 0, "account_ready": False, "balance": None}
 
         class _ProbeExt(CtpbeeApi):
             def on_contract(self, contract) -> None:
                 state["contracts_seen"] += 1
+                state["connected"] = True
+
+            def on_init(self, init: bool) -> None:
+                state["inited"] = True
                 state["connected"] = True
 
             def on_account(self, account) -> None:
@@ -294,7 +298,7 @@ class CtpbeeGateway:
         t0 = time.time()
         try:
             while time.time() - t0 < timeout_sec:
-                if state["connected"] and (state["account_ready"] or state["contracts_seen"] > 100):
+                if state["inited"] and state["account_ready"]:
                     break
                 time.sleep(0.3)
         finally:

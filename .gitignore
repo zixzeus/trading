@@ -1,6 +1,7 @@
 # Local environment & secret files (never commit real credentials)
 .env
 .env.*
+*.env
 !.env.example
 
 # IDE remote server / deployment configurations

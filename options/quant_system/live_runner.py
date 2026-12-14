@@ -37,6 +37,65 @@ from .symbol_mapper import to_ctpbee_symbol
 SH_TZ = ZoneInfo("Asia/Shanghai")
 
 
+def build_live_futures_snapshot(fut_feat: pd.DataFrame, now_sh: datetime) -> pd.DataFrame:
+    """Select each variety's last completed daily feature bar while aligning `fut_ref_price` / `high` / `low`
+    with any newer night/intraday bar (prevents 08:50 morning scan pricing 02:30 options off yesterday 15:00 futures).
+    """
+    if fut_feat.empty:
+        return fut_feat.copy()
+
+    today_str = now_sh.strftime("%Y-%m-%d")
+    if now_sh.hour >= 21:
+        completed_feat = fut_feat.loc[fut_feat["trade_date"] <= today_str]
+    elif now_sh.hour < 15:
+        completed_feat = fut_feat.loc[fut_feat["trade_date"] < today_str]
+    else:
+        completed_feat = fut_feat.loc[fut_feat["trade_date"] <= today_str]
+    if completed_feat.empty:
+        completed_feat = fut_feat
+
+    fut_snap = (
+        completed_feat.sort_values("trade_date")
+        .groupby(["exchange", "underlying_contract"], as_index=False)
+        .last()
+    )
+
+    latest_live = (
+        fut_feat.sort_values("trade_date")
+        .groupby(["exchange", "underlying_contract"], as_index=False)
+        .last()[["exchange", "underlying_contract", "trade_date", "fut_ref_price", "high", "low"]]
+        .rename(
+            columns={
+                "trade_date": "_live_trade_date",
+                "fut_ref_price": "_live_ref_price",
+                "high": "_live_high",
+                "low": "_live_low",
+            }
+        )
+    )
+    fut_snap = fut_snap.merge(latest_live, on=["exchange", "underlying_contract"], how="left")
+    has_newer_live = (
+        fut_snap["_live_trade_date"].notna()
+        & (fut_snap["_live_trade_date"] > fut_snap["trade_date"])
+        & (pd.to_numeric(fut_snap["_live_ref_price"], errors="coerce").fillna(0.0) > 0)
+    )
+    if has_newer_live.any():
+        fut_snap.loc[has_newer_live, "fut_ref_price"] = fut_snap.loc[has_newer_live, "_live_ref_price"]
+        live_hi = pd.to_numeric(fut_snap.loc[has_newer_live, "_live_high"], errors="coerce")
+        live_lo = pd.to_numeric(fut_snap.loc[has_newer_live, "_live_low"], errors="coerce")
+        fut_snap.loc[has_newer_live, "high"] = np.where(
+            live_hi > 0,
+            np.maximum(fut_snap.loc[has_newer_live, "high"], live_hi),
+            fut_snap.loc[has_newer_live, "high"],
+        )
+        fut_snap.loc[has_newer_live, "low"] = np.where(
+            live_lo > 0,
+            np.minimum(fut_snap.loc[has_newer_live, "low"], live_lo),
+            fut_snap.loc[has_newer_live, "low"],
+        )
+    return fut_snap.drop(columns=["_live_trade_date", "_live_ref_price", "_live_high", "_live_low"], errors="ignore")
+
+
 def run_eod_full_market_watchlist(cfg: SystemConfig, out_dir: Path) -> list[dict]:
     """Scan all ~55+ active commodity option varieties across 5 exchanges and produce ranked Watchlist."""
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -46,22 +105,7 @@ def run_eod_full_market_watchlist(cfg: SystemConfig, out_dir: Path) -> list[dict
 
     fut_feat = compute_underlying_features(fut_df, cfg.strategy)
     fut_feat = attach_causal_fundamental_features(fut_feat, lake_dir=cfg.lake_dir, use_akshare_network=True)
-    # During night session (21:00-02:30 CST), night varieties already stamped tomorrow's trading_date
-    # with partial-session volume, while day-only varieties are on today's completed date.
-    # Use each underlying's second-to-last bar if its latest bar is an incomplete night bar, else last bar.
-    now_sh = datetime.now(SH_TZ)
-    in_night_or_preopen = now_sh.hour >= 20 or now_sh.hour < 15
-    if in_night_or_preopen:
-        fut_snap = (
-            fut_feat.sort_values("trade_date")
-            .groupby(["exchange", "underlying_contract"], as_index=False)
-            .nth(-2)
-            .reset_index(drop=True)
-        )
-        if fut_snap.empty:
-            fut_snap = fut_feat.sort_values("trade_date").groupby(["exchange", "underlying_contract"], as_index=False).last()
-    else:
-        fut_snap = fut_feat.sort_values("trade_date").groupby(["exchange", "underlying_contract"], as_index=False).last()
+    fut_snap = build_live_futures_snapshot(fut_feat, datetime.now(SH_TZ))
 
     fut_cols = [
         "exchange", "underlying_contract", "fut_ref_price", "open", "high", "low",
@@ -244,7 +288,7 @@ def probe_dual_gateways(cfg: SystemConfig) -> dict:
     try:
         fw = PreTradeRiskFirewall(cfg.risk, cfg.liquidity, cfg.execution)
         gw = CtpbeeGateway(fw, ctp_env="simnow")
-        res = gw.probe_connection_and_account(timeout_sec=5.0)
+        res = gw.probe_connection_and_account(timeout_sec=10.0)
         if res["connected"]:
             status["ctp_sim_status"] = f"CONNECTED (SimNow 合约表已同步 {res['contracts_seen']} 条)"
         else:

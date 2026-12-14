@@ -276,6 +276,8 @@ class RealtimeOptionStrategyEngine:
                         entry_alpha_score=float(w.get("alpha_score") or 0.0),
                         peak_opt_price=max(unit_px, ref_mkt),
                     )
+                    if self.persist_positions:
+                        self._save_persisted_positions()
         else:
             self.yd_long_positions.pop(sym, None)
 
@@ -659,6 +661,9 @@ class RealtimeOptionStrategyEngine:
             for k, v in raw.items():
                 self.managed_positions[k] = OptionPosition(**v)
                 self.subscribe_targets.add(k)
+                po = parse_option_symbol(k)
+                if po:
+                    self.subscribe_targets.add(po.ctpbee_underlying)
         except Exception:
             pass
 
