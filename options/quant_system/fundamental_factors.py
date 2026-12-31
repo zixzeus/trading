@@ -15,14 +15,26 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
+import json
 from pathlib import Path
 import re
+import time
 from typing import Any, Iterable, Optional
 
 import numpy as np
 import pandas as pd
 
 from .config import DEFAULT_LAKE_DIR, StrategyConfig
+
+# Strictly causal calendar-day windows & freshness guards for exchange registered warehouse receipts
+INV_LOOKBACK_CAL_DAYS = 28        # ~20 trading days baseline
+INV_LOOKBACK_TOLERANCE_DAYS = 17  # Baseline must fall in [t - 45d, t - 28d] (bridges holidays, never multi-month gaps)
+INV_ZSCORE_WINDOW_DAYS = 90       # ~60 trading days (or ~13 weekly readings for SHFE 99qh history)
+INV_ZSCORE_MIN_OBS = 8            # Minimum observations inside 90D window for Z-score
+INV_ZERO_RESET_WINDOW_DAYS = 90   # Flag exchange delivery-month forced 0-reset sawtooth within trailing 90D
+MAX_INV_STALENESS_DAYS = 14       # Never attach warehouse receipt data older than 14 calendar days
+INV_CACHE_STALE_DAYS = 2          # Auto-refresh cached product when latest report_date lags target_date by >2 days
+INV_REFRESH_COOLDOWN_SEC = 4 * 3600  # Avoid hammering upstream APIs repeatedly within 4 hours for unchanged varieties
 
 
 # Exact Eastmoney (`ak.futures_inventory_em`) Chinese variety keys verified against akshare 1.20.73
@@ -216,24 +228,73 @@ def _fetch_single_variety_inventory(product: str) -> pd.DataFrame:
     return combined[["product", "report_date", "inv_level"]]
 
 
+def _load_inventory_refresh_meta(meta_path: Path) -> dict[str, float]:
+    if not meta_path.exists():
+        return {}
+    try:
+        raw = json.loads(meta_path.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            return {str(k).upper(): float(v) for k, v in raw.items() if isinstance(v, (int, float))}
+    except Exception:
+        pass
+    return {}
+
+
+def _save_inventory_refresh_meta(meta_path: Path, meta: dict[str, float]) -> None:
+    try:
+        meta_path.write_text(json.dumps(meta, indent=2, sort_keys=True), encoding="utf-8")
+    except Exception:
+        pass
+
+
 def load_or_build_akshare_inventory_lake(
     lake_dir: Path = DEFAULT_LAKE_DIR,
     products: Optional[Iterable[str]] = None,
     force_refresh: bool = False,
+    target_date: Optional[str] = None,
+    max_stale_days: int = INV_CACHE_STALE_DAYS,
+    min_refresh_interval_sec: float = INV_REFRESH_COOLDOWN_SEC,
 ) -> pd.DataFrame:
-    """Load or build cached daily registered warehouse receipt table (`akshare_inventory_1d.parquet`)."""
+    """Load or build cached daily registered warehouse receipt table (`akshare_inventory_1d.parquet`).
+
+    When `target_date` is supplied (e.g. latest `trade_date` in live scans), any requested product whose
+    cached `max(report_date)` lags `target_date` by more than `max_stale_days` is automatically refreshed
+    from AKShare (subject to a per-product `min_refresh_interval_sec` cooldown to avoid redundant API hits).
+    """
     lake_dir.mkdir(parents=True, exist_ok=True)
     pq_path = lake_dir / "akshare_inventory_1d.parquet"
+    meta_path = lake_dir / "akshare_inventory_meta.json"
 
     req_prods = sorted({str(p).upper() for p in (products or AKSHARE_EM_SYMBOL_MAP.keys())})
     existing = pd.DataFrame(columns=["product", "report_date", "inv_level"])
+    now_ts = time.time()
+    refresh_meta = _load_inventory_refresh_meta(meta_path)
+
     if pq_path.exists() and not force_refresh:
         existing = pd.read_parquet(pq_path)
-        have_prods = set(existing["product"].astype(str).str.upper().unique())
-        missing_prods = [p for p in req_prods if p not in have_prods]
-        if not missing_prods:
+        if not existing.empty:
+            existing["product"] = existing["product"].astype(str).str.upper()
+            existing["report_date"] = existing["report_date"].astype(str)
+            prod_max_dates = existing.groupby("product")["report_date"].max().to_dict()
+        else:
+            prod_max_dates = {}
+
+        missing_prods = [p for p in req_prods if p not in prod_max_dates]
+        stale_prods: list[str] = []
+        if target_date:
+            try:
+                cutoff_str = (pd.to_datetime(target_date) - pd.Timedelta(days=int(max_stale_days))).strftime("%Y-%m-%d")
+                for p in req_prods:
+                    if p in prod_max_dates and str(prod_max_dates[p]) < cutoff_str:
+                        last_chk = refresh_meta.get(p, 0.0)
+                        if (now_ts - last_chk) >= float(min_refresh_interval_sec):
+                            stale_prods.append(p)
+            except Exception:
+                stale_prods = []
+
+        fetch_targets = sorted(set(missing_prods + stale_prods))
+        if not fetch_targets:
             return existing
-        fetch_targets = missing_prods
     else:
         fetch_targets = req_prods
 
@@ -243,9 +304,14 @@ def load_or_build_akshare_inventory_lake(
             for df_p in pool.map(_fetch_single_variety_inventory, fetch_targets):
                 if not df_p.empty:
                     fetched.append(df_p)
+        for p in fetch_targets:
+            refresh_meta[p] = now_ts
+        _save_inventory_refresh_meta(meta_path, refresh_meta)
 
     if fetched:
         merged = pd.concat([existing] + fetched, ignore_index=True) if not existing.empty else pd.concat(fetched, ignore_index=True)
+        merged["product"] = merged["product"].astype(str).str.upper()
+        merged["report_date"] = merged["report_date"].astype(str)
         merged = (
             merged.drop_duplicates(["product", "report_date"], keep="last")
             .sort_values(["product", "report_date"])
@@ -257,28 +323,83 @@ def load_or_build_akshare_inventory_lake(
 
 
 def compute_causal_inventory_features(inv_raw: pd.DataFrame) -> pd.DataFrame:
-    """Compute strictly causal 20D relative change & 60D Z-score on warehouse receipt series."""
+    """Compute strictly causal calendar-aligned ~20TD (28D) relative change & ~60TD (90D) Z-score.
+
+    Key robustness guarantees:
+    1. Calendar-day `merge_asof` lookback (`[t - 45d, t - 28d]`) instead of raw row-count `shift(20)`,
+       so weekly SHFE series, sparse DCE series, and multi-month upstream gaps never cross horizons.
+    2. Calendar-day `90D` rolling Z-score window (`min_periods=8`) consistent across daily & weekly cadences.
+    3. Strictly causal exchange delivery-month zero-reset filter (`inv_reliable=False` whenever warrants
+       drop to <= 0 inside the trailing 90 calendar days, or baseline is missing/<=0), neutralizing
+       forced monthly/quarterly warrant-cancellation sawtooths (e.g. DCE EB / CZCE PF, PK, SH, RM).
+    """
+    cols = ["product", "report_date", "inv_level", "inv_chg_20d", "inv_zscore_60d", "inv_reliable"]
     if inv_raw.empty:
-        return pd.DataFrame(columns=["product", "report_date", "inv_level", "inv_chg_20d", "inv_zscore_60d"])
+        return pd.DataFrame(columns=cols)
 
     out_frames: list[pd.DataFrame] = []
     for prod, g in inv_raw.groupby("product", sort=False):
-        g = g.sort_values("report_date").copy()
-        lvl = g["inv_level"].astype(float)
-        lag20 = lvl.shift(20)
-        # Avoid spurious 100% swings when warrants hover near 0 lots
-        denom = np.maximum(lag20, 50.0)
-        chg20 = np.where((lvl <= 0) & (lag20.fillna(0.0) <= 0), 0.0, (lvl - lag20) / denom)
-        g["inv_chg_20d"] = pd.Series(chg20, index=g.index).clip(-1.0, 1.0).fillna(0.0)
+        g = g.copy()
+        g["dt"] = pd.to_datetime(g["report_date"], errors="coerce")
+        g["inv_level"] = pd.to_numeric(g["inv_level"], errors="coerce")
+        g = (
+            g.dropna(subset=["dt", "inv_level"])
+            .sort_values("dt")
+            .drop_duplicates(["dt"], keep="last")
+            .reset_index(drop=True)
+        )
+        if g.empty:
+            continue
 
-        rmean = lvl.rolling(60, min_periods=15).mean()
-        rstd = lvl.rolling(60, min_periods=15).std()
-        z60 = np.where(rstd > 1e-6, (lvl - rmean) / rstd, 0.0)
-        g["inv_zscore_60d"] = pd.Series(z60, index=g.index).clip(-3.0, 3.0).fillna(0.0)
+        # 1. Strictly causal calendar-day ~20 trading-day (28D) baseline via backward as-of join
+        left_q = pd.DataFrame({
+            "orig_idx": g.index.to_numpy(),
+            "target_past_dt": g["dt"] - pd.Timedelta(days=INV_LOOKBACK_CAL_DAYS),
+        })
+        right_ref = g[["dt", "inv_level"]].rename(columns={"dt": "past_dt", "inv_level": "lag_28d"})
+        matched = pd.merge_asof(
+            left_q.sort_values("target_past_dt"),
+            right_ref.sort_values("past_dt"),
+            left_on="target_past_dt",
+            right_on="past_dt",
+            direction="backward",
+            tolerance=pd.Timedelta(days=INV_LOOKBACK_TOLERANCE_DAYS),
+        ).sort_values("orig_idx")
+
+        lvl = g["inv_level"].to_numpy(dtype=float)
+        lag28 = pd.to_numeric(matched["lag_28d"], errors="coerce").to_numpy(dtype=float)
+
+        # 2. Strictly causal calendar-day 90D Z-score & delivery-month zero-reset detector
+        ts = pd.Series(lvl, index=g["dt"])
+        roll_90d = ts.rolling(f"{INV_ZSCORE_WINDOW_DAYS}D", min_periods=INV_ZSCORE_MIN_OBS)
+        rmean = roll_90d.mean().to_numpy(dtype=float)
+        rstd = roll_90d.std(ddof=1).to_numpy(dtype=float)
+        valid_std = np.isfinite(rstd) & (rstd > 1e-6)
+        safe_std = np.where(valid_std, rstd, 1.0)
+        raw_z60 = np.where(valid_std, (lvl - np.nan_to_num(rmean, nan=0.0)) / safe_std, 0.0)
+        raw_z60 = np.clip(np.nan_to_num(raw_z60, nan=0.0), -3.0, 3.0)
+
+        zero_cnt_90d = (
+            (ts <= 0.0)
+            .astype(float)
+            .rolling(f"{INV_ZERO_RESET_WINDOW_DAYS}D", min_periods=1)
+            .sum()
+            .to_numpy(dtype=float)
+        )
+
+        # Reliable only when current > 0, valid calendar baseline > 0, and NO forced 0-reset in trailing 90D
+        reliable = (lvl > 0.0) & np.isfinite(lag28) & (lag28 > 0.0) & (zero_cnt_90d == 0.0)
+
+        denom = np.maximum(np.where(np.isfinite(lag28), lag28, 50.0), 50.0)
+        raw_chg = np.where(reliable, (lvl - lag28) / denom, 0.0)
+        g["inv_chg_20d"] = np.clip(np.nan_to_num(raw_chg, nan=0.0), -1.0, 1.0)
+        g["inv_zscore_60d"] = np.where(reliable, raw_z60, 0.0)
+        g["inv_reliable"] = reliable
         g["product"] = str(prod).upper()
-        out_frames.append(g[["product", "report_date", "inv_level", "inv_chg_20d", "inv_zscore_60d"]])
+        g["report_date"] = g["dt"].dt.strftime("%Y-%m-%d")
+        out_frames.append(g[cols])
 
-    return pd.concat(out_frames, ignore_index=True)
+    return pd.concat(out_frames, ignore_index=True) if out_frames else pd.DataFrame(columns=cols)
 
 
 def _delivery_year_month(underlying_contract: str, trade_date_str: str) -> Optional[int]:
@@ -396,14 +517,25 @@ def attach_causal_fundamental_features(
     df["carry_ann"] = df["carry_ann"].fillna(0.0)
     df["oi_chg_5d"] = df["oi_chg_5d"].fillna(0.0)
 
-    # 2. AKShare Registered Warehouse Receipts / Inventory (backward as-of join)
+    # 2. AKShare Registered Warehouse Receipts / Inventory (backward as-of join with staleness guard)
     prods = sorted(df["product_upper"].unique())
+    max_trade_date = str(df["trade_date"].astype(str).max())
     inv_pq = lake_dir / "akshare_inventory_1d.parquet"
-    if use_akshare_network or inv_pq.exists():
+    if use_akshare_network:
         try:
-            inv_raw = load_or_build_akshare_inventory_lake(lake_dir=lake_dir, products=prods, force_refresh=False)
+            inv_raw = load_or_build_akshare_inventory_lake(
+                lake_dir=lake_dir,
+                products=prods,
+                force_refresh=False,
+                target_date=max_trade_date,
+            )
         except Exception:
             inv_raw = pd.read_parquet(inv_pq) if inv_pq.exists() else pd.DataFrame()
+    elif inv_pq.exists():
+        try:
+            inv_raw = pd.read_parquet(inv_pq)
+        except Exception:
+            inv_raw = pd.DataFrame()
     else:
         inv_raw = pd.DataFrame()
 
@@ -420,16 +552,18 @@ def attach_causal_fundamental_features(
             if g_inv is not None and not g_inv.empty:
                 joined = pd.merge_asof(
                     g_sorted,
-                    g_inv[["inv_dt", "inv_level", "inv_chg_20d", "inv_zscore_60d"]],
+                    g_inv[["inv_dt", "inv_level", "inv_chg_20d", "inv_zscore_60d", "inv_reliable"]],
                     left_on="trade_dt",
                     right_on="inv_dt",
                     direction="backward",
+                    tolerance=pd.Timedelta(days=MAX_INV_STALENESS_DAYS),
                 )
             else:
                 joined = g_sorted.copy()
                 joined["inv_level"] = np.nan
                 joined["inv_chg_20d"] = 0.0
                 joined["inv_zscore_60d"] = 0.0
+                joined["inv_reliable"] = False
             merged_parts.append(joined)
         df = pd.concat(merged_parts, ignore_index=True)
         df = df.drop(columns=["trade_dt", "inv_dt"], errors="ignore")
@@ -437,9 +571,11 @@ def attach_causal_fundamental_features(
         df["inv_level"] = np.nan
         df["inv_chg_20d"] = 0.0
         df["inv_zscore_60d"] = 0.0
+        df["inv_reliable"] = False
 
-    df["inv_chg_20d"] = df["inv_chg_20d"].fillna(0.0)
-    df["inv_zscore_60d"] = df["inv_zscore_60d"].fillna(0.0)
+    df["inv_reliable"] = df["inv_reliable"].fillna(False).astype(bool)
+    df["inv_chg_20d"] = np.where(df["inv_reliable"], df["inv_chg_20d"].fillna(0.0), 0.0)
+    df["inv_zscore_60d"] = np.where(df["inv_reliable"], df["inv_zscore_60d"].fillna(0.0), 0.0)
     return df.drop(columns=["product_upper"], errors="ignore")
 
 
@@ -458,7 +594,11 @@ def compute_fundamental_resonance_scores(df: pd.DataFrame, cfg: StrategyConfig) 
     oi_chg = pd.to_numeric(df.get("oi_chg_5d", 0.0), errors="coerce").fillna(0.0).to_numpy(dtype=float)
 
     # 1. Inventory Tightness: destocking (<0) & low inventory Z-score (<0) favor Call (+1); pile-up favors Put (-1)
-    has_inv = np.isfinite(inv_lvl) & (inv_lvl > 0)
+    if "inv_reliable" in df.columns:
+        inv_rel = df["inv_reliable"].fillna(False).astype(bool).to_numpy()
+    else:
+        inv_rel = np.ones(len(df), dtype=bool)
+    has_inv = np.isfinite(inv_lvl) & (inv_lvl > 0) & inv_rel
     raw_inv = -dir_sign * (0.65 * np.tanh(inv_chg / 0.15) + 0.35 * np.tanh(inv_z / 1.5))
     s_inv = np.where(has_inv, raw_inv, 0.0)
 
@@ -503,30 +643,58 @@ def enrich_watchlist_with_live_akshare(records: list[dict], lake_dir: Path = DEF
     except ImportError:
         return records
 
+    today_dt = datetime.now()
+    today_iso = today_dt.strftime("%Y-%m-%d")
+    today_compact = today_dt.strftime("%Y%m%d")
+    req_prods = sorted({str(rec.get("product", "")).upper() for rec in records if rec.get("product")})
+
     inv_pq = lake_dir / "akshare_inventory_1d.parquet"
-    latest_inv_by_prod: dict[str, dict[str, float]] = {}
-    if inv_pq.exists():
+    latest_inv_by_prod: dict[str, dict[str, Any]] = {}
+    try:
+        inv_raw = load_or_build_akshare_inventory_lake(
+            lake_dir=lake_dir,
+            products=req_prods,
+            force_refresh=False,
+            target_date=today_iso,
+        )
+    except Exception:
+        inv_raw = pd.read_parquet(inv_pq) if inv_pq.exists() else pd.DataFrame()
+
+    if not inv_raw.empty:
         try:
-            inv_feat = compute_causal_inventory_features(pd.read_parquet(inv_pq))
+            inv_feat = compute_causal_inventory_features(inv_raw)
             last_rows = inv_feat.sort_values("report_date").groupby("product", as_index=False).last()
+            today_ts = pd.Timestamp(today_iso)
             for _, r in last_rows.iterrows():
+                rep_dt = str(r["report_date"])
+                age_days = int((today_ts - pd.Timestamp(rep_dt)).days)
+                fresh = 0 <= age_days <= MAX_INV_STALENESS_DAYS
+                reliable = bool(r["inv_reliable"]) and fresh
                 latest_inv_by_prod[str(r["product"]).upper()] = {
                     "inv_level": float(r["inv_level"]),
-                    "inv_chg_20d_pct": round(float(r["inv_chg_20d"]) * 100.0, 2),
+                    "inv_report_date": rep_dt,
+                    "inv_reliable": reliable,
+                    "inv_stale": not fresh,
+                    "inv_chg_20d_pct": round(float(r["inv_chg_20d"]) * 100.0, 2) if reliable else 0.0,
                 }
         except Exception:
             pass
 
     spot_basis_cache: dict[str, Optional[float]] = {}
     top20_cache: dict[str, dict[str, Any]] = {}
-    today_compact = datetime.now().strftime("%Y%m%d")
 
     for rec in records:
         prod_u = str(rec.get("product", "")).upper()
         inv_info = latest_inv_by_prod.get(prod_u)
         if inv_info:
             rec["ak_inv_level"] = int(inv_info["inv_level"])
+            rec["ak_inv_report_date"] = inv_info["inv_report_date"]
+            rec["ak_inv_reliable"] = bool(inv_info["inv_reliable"])
             rec["ak_inv_chg_20d_pct"] = inv_info["inv_chg_20d_pct"]
+            if inv_info["inv_stale"]:
+                rec["ak_inv_note"] = "stale_over_14d"
+            elif not inv_info["inv_reliable"]:
+                rec["ak_inv_note"] = "exchange_warrant_zero_reset_filtered"
 
         # 1. Live Spot-Futures Basis Rate (`futures_spot_sys`)
         if prod_u not in spot_basis_cache:

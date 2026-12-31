@@ -133,9 +133,11 @@ def prewarm_underlying_15m_stats(watchlist: list[dict]) -> dict[str, dict[str, A
         uniq_syms = sorted(set(tq_syms))
         if uniq_syms:
             try:
-                for sym_tq, q in zip(uniq_syms, api.get_quote_list(uniq_syms)):
+                q_list = api.get_quote_list(uniq_syms)
+                api.wait_update(deadline=time.time() + 1.5)
+                for sym_tq, q in zip(uniq_syms, q_list):
                     c_sym = canonicalize_ctpbee_symbol(sym_tq)
-                    lp = clean_market_price(getattr(q, "last_price", 0.0))
+                    lp = clean_market_price(getattr(q, "last_price", 0.0)) or clean_market_price(getattr(q, "pre_settlement", 0.0))
                     if lp > 0:
                         stats["seed_quotes"][c_sym] = {
                             "dt": str(getattr(q, "datetime", ""))[:19],
@@ -204,6 +206,7 @@ class SimNowOptionStrategyExt(CtpbeeApi):
         self._submitted_order_ids: set[str] = set()
         self._terminal_orders: dict[str, str] = {}
         self._seen_trade_keys: set[str] = set()
+        self._flushed_engine_event_idx: int = 0
 
         self.status_file = self.state_dir / "simnow_live_status.json"
         self.events_file = self.state_dir / "simnow_events.jsonl"
@@ -223,7 +226,15 @@ class SimNowOptionStrategyExt(CtpbeeApi):
         with self.events_file.open("a", encoding="utf-8") as f:
             f.write(json.dumps(rec, ensure_ascii=False) + "\n")
 
+    def _flush_engine_events(self) -> None:
+        while self._flushed_engine_event_idx < len(self.engine.events_log):
+            ev = dict(self.engine.events_log[self._flushed_engine_event_idx])
+            self._flushed_engine_event_idx += 1
+            ev_type = str(ev.pop("event", "ENGINE_DIAGNOSTIC"))
+            self._log_event(ev_type, ev)
+
     def _persist_status(self) -> None:
+        self._flush_engine_events()
         with self._lock:
             active_orders_snap = {k: dict(v) for k, v in self.active_orders.items()}
             broker_pos_snap = {k: dict(v) for k, v in self.broker_positions.items()}
@@ -244,6 +255,7 @@ class SimNowOptionStrategyExt(CtpbeeApi):
             "broker_positions": broker_pos_snap,
             "watchlist_armed": self.engine.watchlist_status_rows(),
             "active_orders": active_orders_snap,
+            "recent_engine_events": self.engine.events_log[-15:],
         }
         tmp = self.status_file.with_suffix(".tmp")
         tmp.write_text(json.dumps(snap, indent=2, ensure_ascii=False), encoding="utf-8")
@@ -320,6 +332,7 @@ class SimNowOptionStrategyExt(CtpbeeApi):
             source="simnow_ctp_md",
         )
         intents = self.engine.on_quote_tick(q_tick, effective_equity=self.effective_sizing_equity())
+        self._flush_engine_events()
         for intent in intents:
             self._submit_ctp_intent(intent)
 
@@ -335,6 +348,8 @@ class SimNowOptionStrategyExt(CtpbeeApi):
         raw_order_id = self.action.send_order(req)
         order_id = normalize_ctp_order_id(raw_order_id)
         if not order_id:
+            if intent.direction == "BUY" and intent.offset == "OPEN":
+                self.engine.clear_pending_entry(po.ctpbee_symbol, filled=False)
             return None
 
         with self._lock:
@@ -360,7 +375,10 @@ class SimNowOptionStrategyExt(CtpbeeApi):
             if term_st is not None:
                 meta["status"] = term_st
                 if term_st in ("CANCELLED", "REJECTED"):
-                    self.engine.clear_pending_exit(po.ctpbee_symbol)
+                    if intent.direction == "BUY" and intent.offset == "OPEN":
+                        self.engine.clear_pending_entry(po.ctpbee_symbol, filled=False)
+                    else:
+                        self.engine.clear_pending_exit(po.ctpbee_symbol)
                 self._log_event("ORDER_TERMINAL", {"order_id": order_id, "final_status": term_st, "local_symbol": po.ctpbee_symbol})
             else:
                 self.active_orders[order_id] = meta
@@ -422,7 +440,11 @@ class SimNowOptionStrategyExt(CtpbeeApi):
                 if is_terminal:
                     done = self.active_orders.pop(oid)
                     if order.status in (Status.CANCELLED, Status.REJECTED) or st_name in ("CANCELLED", "REJECTED"):
-                        self.engine.clear_pending_exit(done["local_symbol"])
+                        if done.get("direction") == "BUY" and done.get("offset") == "OPEN":
+                            was_filled = int(done.get("traded_qty") or 0) > 0
+                            self.engine.clear_pending_entry(done["local_symbol"], filled=was_filled)
+                        else:
+                            self.engine.clear_pending_exit(done["local_symbol"])
                     self._log_event("ORDER_TERMINAL", {"order_id": oid, "final_status": st_name, "local_symbol": done["local_symbol"]})
 
         if should_persist or self.inited:
@@ -557,21 +579,35 @@ def run_simnow_ctp_service(
     t0 = time.time()
     eager_sub_done = False
     last_pos_query_ts = 0.0
+    last_inst_query_ts = t0
     try:
         while not stop_flag["stop"]:
             time.sleep(1.0)
             now_ts = time.time()
             trader = getattr(app, "trader", None)
-            if trader is not None and getattr(trader, "contract_required", False):
-                pos_ready = bool(getattr(trader, "position_required", False))
-                need_initial_pos = (not pos_ready) and (now_ts - last_pos_query_ts >= 1.3)
-                need_periodic_pos = pos_ready and ext.inited and (now_ts - last_pos_query_ts >= 60.0)
-                if need_initial_pos or need_periodic_pos:
+            if trader is not None:
+                # If initial reqQryInstrument in onRspSettlementInfoConfirm was dropped/throttled by SimNow,
+                # retry reqQryInstrument once login succeeds and contracts remain unsynced.
+                login_ok = bool(getattr(trader, "login_required", False))
+                contract_ok = bool(getattr(trader, "contract_required", False))
+                if login_ok and (not contract_ok) and ext.contracts_synced == 0 and (now_ts - last_inst_query_ts >= 12.0):
                     try:
-                        app.action.query_position()
+                        trader.reqid = int(getattr(trader, "reqid", 0)) + 1
+                        trader.reqQryInstrument({}, trader.reqid)
                     except Exception:
                         pass
-                    last_pos_query_ts = now_ts
+                    last_inst_query_ts = now_ts
+
+                if contract_ok:
+                    pos_ready = bool(getattr(trader, "position_required", False))
+                    need_initial_pos = (not pos_ready) and (now_ts - last_pos_query_ts >= 1.3)
+                    need_periodic_pos = pos_ready and ext.inited and (now_ts - last_pos_query_ts >= 60.0)
+                    if need_initial_pos or need_periodic_pos:
+                        try:
+                            app.action.query_position()
+                        except Exception:
+                            pass
+                        last_pos_query_ts = now_ts
 
             if (now_ts - t0) >= 6.0 and getattr(app.market, "login_status", True):
                 missing_subs = [s for s in list(ext.subscribe_targets) if s not in ext.subscribed_symbols]

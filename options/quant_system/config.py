@@ -118,14 +118,15 @@ def get_variety_spec(product: str, exchange: str = "") -> VarietySpec:
 @dataclass(frozen=True)
 class LiquidityConfig:
     """Dynamic full-market liquidity gates (zero hardcoded variety whitelist)."""
-    min_series_volume: int = 300       # Minimum total option volume in the (underlying, expiry) chain
-    min_series_oi: int = 1000          # Minimum total option open interest in the chain
+    min_series_volume: int = 500       # Minimum total option volume in the (underlying, expiry) chain
+    min_series_oi: int = 1200          # Minimum total option open interest in the chain
     min_contract_volume: int = 30      # Minimum daily volume for candidate contract
     min_contract_oi: int = 50          # Minimum open interest for candidate contract
-    min_tick_multiple: float = 5.0     # Price must strictly exceed 5 * option_tick (no lottery ticks)
-    max_relative_spread: float = 0.06  # Live bid-ask relative spread cap: (ask - bid) / mid <= 6%
-    min_book_depth: int = 2            # Live order book top-level depth floor
-    max_volume_participation: float = 0.05  # Max order size <= 5% of bar/daily contract volume
+    min_tick_multiple: float = 4.0     # Price must strictly exceed 4 * option_tick (no 1-tick lottery noise)
+    max_relative_spread: float = 0.22  # Live bid-ask relative spread cap for OTM options (<= 22%)
+    max_spread_ticks: int = 6          # Always permit <= 6 option ticks bid-ask spread on cheap OTM options
+    min_book_depth: int = 1            # Live order book top-level depth floor (SimNow often quotes 1 lot)
+    max_volume_participation: float = 0.25  # Max order size <= 25% of effective contract liquidity
 
 
 @dataclass(frozen=True)
@@ -142,23 +143,25 @@ class StrategyConfig:
     min_smile_peers: int = 6
     max_smile_peers: int = 12
     min_each_side: int = 2
-    min_composite_score: float = 0.18
-    top_k_per_day: int = 3             # Max new positions opened per day across whole market
+    min_composite_score: float = 0.10
+    top_k_per_day: int = 8             # Max new positions opened per day across whole market
     one_per_underlying: bool = True
     # Layer 3 (AKShare >= 1.20.73): Physical Inventory + Term-Structure Carry + OI Flow Resonance
     fundamental_weight: float = 0.22       # Directional fundamental resonance tilt on alpha_score
     fundamental_veto_floor: float = -0.25  # Block trades fighting extreme carry + inventory + OI headwinds
-    # Contract DTE x |Delta| bucket (2025-2026 empirically validated Near-ATM sweet spot)
-    dte_range: Tuple[int, int] = (15, 45)
-    abs_delta_range: Tuple[float, float] = (0.35, 0.55)
-    otm_only: bool = False
+    # Contract DTE x |Delta| bucket (Strictly OTM options: low per-lot premium cost, high convexity)
+    dte_range: Tuple[int, int] = (12, 60)
+    abs_delta_range: Tuple[float, float] = (0.12, 0.42)
+    otm_only: bool = True
     # Entry timing cadence
-    entry_mode: str = "Intraday_Breakout"  # EOD_NextOpen | Intraday_Breakout
+    entry_mode: str = "Intraday_Breakout"  # EOD_NextOpen | Intraday_Breakout | Realtime_OTM_Direct
+    direct_trigger_atr_buffer: float = 0.05  # Light +0.05 ATR directional confirmation for Realtime_OTM_Direct
+    max_option_chase_ratio: float = 1.35     # Option-price anti-chase ceiling vs watchlist reference option price
     trend_ema_fast: int = 10
     trend_ema_slow: int = 30
-    breakout_lookback: int = 5         # Daily bars or intraday bars lookback
-    min_volume_ratio: float = 1.3      # Underlying volume confirmation ratio
-    max_chase_atr: float = 1.2         # Do not chase extended breakouts
+    breakout_lookback: int = 2         # 2-day short lookback instead of 5-day extreme
+    min_volume_ratio: float = 1.05     # Underlying volume confirmation ratio
+    max_chase_atr: float = 1.8         # Underlying ATR anti-chase window
     # Position scaling mode
     scaling_mode: str = "S0_SingleShot"  # S0_SingleShot | S1_SplitConfirm | S2_ProfitPyramid | S3_ProfitRoll
     pyramid_profit_trigger: float = 0.40    # +40% unrealized gain required for S2 add-on
@@ -182,18 +185,22 @@ class StrategyConfig:
 
 @dataclass(frozen=True)
 class RiskConfig:
-    """Account-level & per-position hard risk budgets (default 300,000 RMB medium account)."""
+    """Account-level & per-position option-premium budgets (sized strictly by option_price * multiplier)."""
     initial_capital: float = 300_000.0
-    risk_per_trade_pct: float = 0.012          # 1.2% equity = 3,600 RMB per trade initial budget
-    single_lot_fallback_max_pct: float = 0.020 # Allow 1-lot entry up to 2.0% equity on high-value options
-    max_underlying_risk_pct: float = 0.025     # Max 2.5% equity open premium cost in one variety
-    max_portfolio_premium_pct: float = 0.12    # Max 12% equity total open long option cost
-    max_concurrent_positions: int = 8
-    max_daily_loss_pct: float = 0.03           # 3% daily realized + unrealized loss circuit breaker
+    risk_per_trade_pct: float = 0.030          # 3.0% equity = 9,000 RMB option premium budget per position
+    single_lot_fallback_max_pct: float | None = None  # Auto-scales (~1.67x risk_per_trade_pct = 5.0%) when None
+    max_underlying_risk_pct: float = 0.060     # Max 6.0% equity open option premium cost in one variety
+    max_portfolio_premium_pct: float = 0.30    # Max 30% equity total open long option premium cost
+    max_concurrent_positions: int = 10
+    max_lots_per_order: int = 30               # Single-order lot cap on thin option orderbooks
+    max_daily_loss_pct: float = 0.06           # 6% daily realized + unrealized loss circuit breaker
 
     def __post_init__(self) -> None:
         if self.initial_capital <= 0 or not math.isfinite(self.initial_capital):
             raise ValueError("initial_capital must be positive and finite")
+        if self.single_lot_fallback_max_pct is None:
+            auto_fb = round(min(0.15, self.risk_per_trade_pct * (0.020 / 0.012)), 6)
+            object.__setattr__(self, "single_lot_fallback_max_pct", auto_fb)
         for attr in (
             "risk_per_trade_pct",
             "single_lot_fallback_max_pct",
@@ -220,8 +227,9 @@ class ExecutionConfig:
     gateway_type: str = "paper"        # paper | tqkq | ctpbee
     ctp_env: str = "simnow"            # simnow | simnow_7x24 | live
     confirm_live_trading: bool = False
-    limit_slippage_ticks: int = 1      # Limit price ceiling = ask + 1 * tick (never market order)
-    stale_order_timeout_sec: float = 15.0
+    limit_slippage_ticks: int = 2      # Limit price ceiling = ask + 2 * tick (never market order)
+    stale_order_timeout_sec: float = 25.0
+    entry_retry_cooldown_sec: float = 60.0
     state_dir: Path = DEFAULT_STATE_DIR
 
 

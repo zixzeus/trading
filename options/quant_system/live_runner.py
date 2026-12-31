@@ -111,41 +111,48 @@ def run_eod_full_market_watchlist(cfg: SystemConfig, out_dir: Path) -> list[dict
         "exchange", "underlying_contract", "fut_ref_price", "open", "high", "low",
         "atr_14", "ema_fast", "ema_slow", "prev_high_n", "prev_low_n", "fut_vol_ratio", "mom_10",
         "rv_20", "rv_cone_p25", "rv_cone_p50", "rv_cone_p75", "rv_cone_min", "rv_cone_max",
-        "inv_level", "inv_chg_20d", "inv_zscore_60d", "carry_ann", "oi_chg_5d",
+        "inv_level", "inv_chg_20d", "inv_zscore_60d", "inv_reliable", "carry_ann", "oi_chg_5d",
     ]
-    # Drop night-off-hours bid/ask from EOD scoring (live bid/ask gate is enforced at order execution in PreTradeRiskFirewall)
-    opt_eod = opt_df.drop(columns=["bid", "ask"], errors="ignore")
-    merged = opt_eod.merge(
+    # Keep live bid/ask so active market scans prioritize quoted OTM options & exclude one-sided dead ask books
+    merged = opt_df.merge(
         fut_snap[fut_cols].rename(columns={"open": "fut_open", "high": "fut_high", "low": "fut_low"}),
         on=["exchange", "underlying_contract"],
         how="inner",
     )
     scored = score_daily_cross_section(merged, cfg.strategy, refine_american_top=True)
-    watch_cfg = replace(cfg.strategy, entry_mode="Intraday_Breakout", top_k_per_day=8)
+    watch_cfg = replace(cfg.strategy, entry_mode="Realtime_OTM_Direct", otm_only=True, top_k_per_day=12)
     watchlist = filter_and_rank_watchlist(scored, cfg.liquidity, watch_cfg)
-    if len(watchlist) < 6:
-        # Supplement with top trend-aligned undervalued liquid contracts across all 5 exchanges up to 6 varieties
+    if len(watchlist) < 10:
+        # Supplement with top trend-aligned undervalued liquid OTM contracts across all 5 exchanges
         c_tmp = scored.copy()
         s_stats = c_tmp.groupby(["exchange", "series_id"], as_index=False).agg(series_vol=("volume", "sum"), series_oi=("open_interest", "sum"))
         c_tmp = c_tmp.merge(s_stats, on=["exchange", "series_id"], how="left")
+        dead_ask = (
+            c_tmp["bid"].notna() & (c_tmp["bid"] > 0) & (c_tmp["ask"].isna() | (c_tmp["ask"] <= 0))
+            if ("bid" in c_tmp.columns and "ask" in c_tmp.columns)
+            else False
+        )
         ok = (
             (c_tmp["open_interest"] >= 50)
+            & (c_tmp["series_vol"] >= 200)
+            & (~dead_ask)
             & (c_tmp["mkt_price"] > cfg.liquidity.min_tick_multiple * c_tmp["option_tick"])
             & c_tmp["dte"].between(*watch_cfg.dte_range)
             & c_tmp["abs_delta"].between(*watch_cfg.abs_delta_range)
-            & (c_tmp["is_otm"] if watch_cfg.otm_only else True)
-            & (c_tmp["alpha_score"] > 0.05)
+            & c_tmp["is_otm"]
+            & ((c_tmp["alpha_score"] > 0.02) | (c_tmp.get("score_M0_Legacy", pd.Series(-1.0, index=c_tmp.index)) > 0.02))
             & (
-                ((c_tmp["right"] == "C") & (c_tmp["fut_ref_price"] > c_tmp["ema_slow"]))
-                | ((c_tmp["right"] == "P") & (c_tmp["fut_ref_price"] < c_tmp["ema_slow"]))
+                ((c_tmp["right"] == "C") & ((c_tmp["fut_ref_price"] > c_tmp["ema_slow"]) | (c_tmp["fut_ref_price"] >= c_tmp["ema_fast"])))
+                | ((c_tmp["right"] == "P") & ((c_tmp["fut_ref_price"] < c_tmp["ema_slow"]) | (c_tmp["fut_ref_price"] <= c_tmp["ema_fast"])))
             )
         )
         extra = c_tmp.loc[ok].copy()
         if not extra.empty:
+            buf = float(getattr(watch_cfg, "direct_trigger_atr_buffer", 0.05))
             extra["breakout_trigger"] = np.where(
                 extra["right"] == "C",
-                np.maximum(extra["prev_high_n"], extra["fut_high"]),
-                np.minimum(extra["prev_low_n"], extra["fut_low"]),
+                extra["fut_ref_price"] + buf * extra["atr_14"],
+                extra["fut_ref_price"] - buf * extra["atr_14"],
             )
             extra["struct_stop_ref"] = np.where(
                 extra["right"] == "C",
@@ -154,37 +161,55 @@ def run_eod_full_market_watchlist(cfg: SystemConfig, out_dir: Path) -> list[dict
             )
             watchlist = (
                 pd.concat([watchlist, extra], ignore_index=True)
-                .sort_values("alpha_score", ascending=False)
+                .drop_duplicates(["tq_symbol"], keep="first")
                 .drop_duplicates(["exchange", "product"], keep="first")
-                .head(6)
+                .head(18)
             )
 
     records: list[dict] = []
-    for _, r in watchlist.head(12).iterrows():
-        fill_est = round_to_tick(float(r["mkt_price"]) + cfg.execution.limit_slippage_ticks * float(r["option_tick"]), float(r["option_tick"]))
+    for _, r in watchlist.iterrows():
+        live_ask = float(r["ask"]) if ("ask" in r and pd.notna(r["ask"]) and float(r["ask"]) > 0) else 0.0
+        live_bid = float(r["bid"]) if ("bid" in r and pd.notna(r["bid"]) and float(r["bid"]) > 0) else 0.0
+        # Use live option ask price when spread is healthy, otherwise latest option mkt_price (never futures price!)
+        if live_ask > 0 and (live_bid <= 0 or (live_ask - live_bid) / live_ask <= 0.35):
+            ref_opt_px = live_ask
+        else:
+            ref_opt_px = float(r["mkt_price"])
+
+        fill_est = round_to_tick(
+            ref_opt_px + cfg.execution.limit_slippage_ticks * float(r["option_tick"]),
+            float(r["option_tick"]),
+        )
+        eff_avail_vol = max(int(r["volume"]), int(float(r["open_interest"]) * 0.35), 200)
         lots, _ = compute_initial_order_lots(
             equity=cfg.risk.initial_capital,
             cash=cfg.risk.initial_capital,
             entry_fill_price=fill_est,
             multiplier=float(r["multiplier"]),
             fee_per_lot=float(r["fee_per_lot"]),
-            avail_volume=max(int(r["volume"]), 50),
+            avail_volume=eff_avail_vol,
             open_underlying_cost=0.0,
             open_portfolio_cost=0.0,
             risk_cfg=cfg.risk,
             liq_cfg=cfg.liquidity,
-            strat_cfg=cfg.strategy,
+            strat_cfg=watch_cfg,
         )
-        lots = max(lots, 1)
-        est_cost = fill_est * float(r["multiplier"]) * lots + 2.0 * float(r["fee_per_lot"]) * lots
+        # Skip contracts whose single-lot option premium exceeds per-trade fallback budget (zero phantom 1-lot placeholders)
+        if lots <= 0:
+            continue
+        unit_opt_cost = fill_est * float(r["multiplier"]) + 2.0 * float(r["fee_per_lot"])
+        est_cost = unit_opt_cost * lots
         records.append({
             "trade_date": str(r["trade_date"]),
             "exchange": str(r["exchange"]),
             "product": str(r["product"]),
             "tq_symbol": str(r["tq_symbol"]),
             "ctpbee_symbol": to_ctpbee_symbol(str(r["tq_symbol"])),
+            "entry_mode": "Realtime_OTM_Direct",
+            "is_otm": bool(r.get("is_otm", True)),
             "right": str(r["right"]),
             "strike": float(r["strike"]),
+            "fut_ref_price": round(float(r["fut_ref_price"]), 2),
             "dte": int(r["dte"]),
             "mkt_price": round(float(r["mkt_price"]), 4),
             "crr_fair_price": round(float(r["crr_fair_price"]), 4) if pd.notna(r.get("crr_fair_price")) else None,
@@ -198,11 +223,16 @@ def run_eod_full_market_watchlist(cfg: SystemConfig, out_dir: Path) -> list[dict
             "fund_composite": round(float(r.get("fund_composite", 0.0) or 0.0), 4),
             "carry_ann_pct": round(float(r.get("carry_ann", 0.0) or 0.0) * 100.0, 2),
             "expiry_date": str(r["expiry_date"]),
+            "atr_14": round(float(r["atr_14"]), 4),
+            "open_interest": int(r["open_interest"]),
             "breakout_trigger": round(float(r["breakout_trigger"]), 2),
             "struct_stop_ref": round(float(r["struct_stop_ref"]), 2),
+            "unit_option_cost_rmb": round(unit_opt_cost, 2),
             "suggested_lots": int(lots),
             "est_cost_rmb": round(est_cost, 2),
         })
+        if len(records) >= 10:
+            break
 
     records = enrich_watchlist_with_live_akshare(records, lake_dir=cfg.lake_dir)
     (out_dir / "watchlist_latest.json").write_text(json.dumps(records, indent=2, ensure_ascii=False))

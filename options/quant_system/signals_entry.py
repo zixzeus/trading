@@ -45,7 +45,11 @@ def filter_and_rank_watchlist(
         has_ba = df["bid"].notna() & df["ask"].notna() & (df["bid"] > 0) & (df["ask"] > df["bid"])
         mid = 0.5 * (df["bid"] + df["ask"])
         rel_spr = (df["ask"] - df["bid"]) / np.maximum(mid, 1e-8)
-        liq_ok = liq_ok & (~has_ba | (rel_spr <= liq_cfg.max_relative_spread))
+        max_ticks = int(getattr(liq_cfg, "max_spread_ticks", 0) or 0)
+        tick_spr = (df["ask"] - df["bid"]) / np.maximum(df["option_tick"], 1e-8)
+        spr_ok = (rel_spr <= liq_cfg.max_relative_spread) | ((max_ticks > 0) & (tick_spr <= max_ticks + 1e-6))
+        one_sided_dead_ask = df["bid"].notna() & (df["bid"] > 0) & (df["ask"].isna() | (df["ask"] <= 0))
+        liq_ok = liq_ok & (~has_ba | spr_ok) & (~one_sided_dead_ask)
 
     # DTE x |Delta| 9-grid bucket filter
     dte_lo, dte_hi = strat_cfg.dte_range
@@ -75,6 +79,15 @@ def filter_and_rank_watchlist(
         )
         brk_ok = (call_brk | put_brk) & (df["fut_vol_ratio"] >= strat_cfg.min_volume_ratio)
         cand = df.loc[liq_ok & grid_ok & dir_ok & val_ok & brk_ok].copy()
+    elif strat_cfg.entry_mode == "Realtime_OTM_Direct":
+        # Direct OTM option mode: enter cheap undervalued OTM options aligned with trend/momentum without waiting for 6-day futures extremes
+        bull_direct = (df["fut_ref_price"] > df["ema_slow"]) | ((df["fut_ref_price"] >= df["ema_fast"]) & (df["mom_10"] > -0.015))
+        bear_direct = (df["fut_ref_price"] < df["ema_slow"]) | ((df["fut_ref_price"] <= df["ema_fast"]) & (df["mom_10"] < 0.015))
+        dir_direct = ((df["right"] == "C") & bull_direct) | ((df["right"] == "P") & bear_direct)
+        val_direct = sc_series >= strat_cfg.min_composite_score
+        if "score_M0_Legacy" in df.columns:
+            val_direct = val_direct | ((df["score_M0_Legacy"] > 0.04) & (sc_series > 0.0))
+        cand = df.loc[liq_ok & grid_ok & dir_direct & val_direct].copy()
     else:
         # Intraday_Breakout watchlist: EOD selects undervalued trend-aligned candidates & sets breakout trigger
         near_brk_call = (df["right"] == "C") & (df["fut_ref_price"] >= df["prev_high_n"] - 0.8 * df["atr_14"])
@@ -89,18 +102,37 @@ def filter_and_rank_watchlist(
 
     f_hi_col = "fut_high" if "fut_high" in cand.columns else "high"
     f_lo_col = "fut_low" if "fut_low" in cand.columns else "low"
-    cand["breakout_trigger"] = np.where(
-        cand["right"] == "C",
-        np.maximum(cand["prev_high_n"], cand[f_hi_col]),
-        np.minimum(cand["prev_low_n"], cand[f_lo_col]),
-    )
+    if strat_cfg.entry_mode == "Realtime_OTM_Direct":
+        buf = float(getattr(strat_cfg, "direct_trigger_atr_buffer", 0.05))
+        cand["breakout_trigger"] = np.where(
+            cand["right"] == "C",
+            cand["fut_ref_price"] + buf * cand["atr_14"],
+            cand["fut_ref_price"] - buf * cand["atr_14"],
+        )
+        # Prioritize liquid chains with active two-sided quotes & high OTM payoff ratio
+        rank_bonus = np.zeros(len(cand), dtype=float)
+        if "bid" in cand.columns and "ask" in cand.columns:
+            live_ba = cand["bid"].notna() & cand["ask"].notna() & (cand["bid"] > 0) & (cand["ask"] > cand["bid"])
+            rank_bonus += np.where(live_ba, 0.10, 0.0)
+        if "series_vol" in cand.columns:
+            rank_bonus += np.clip(np.log10(np.maximum(cand["series_vol"].to_numpy(dtype=float), 100.0)) - 2.5, 0.0, 2.0) * 0.05
+        if "score_M0_Legacy" in cand.columns:
+            rank_bonus += np.where(cand["score_M0_Legacy"] > 0, np.clip(cand["score_M0_Legacy"], 0.0, 0.4) * 0.25, 0.0)
+        cand["_rank_score"] = cand["alpha_score"] + rank_bonus
+    else:
+        cand["breakout_trigger"] = np.where(
+            cand["right"] == "C",
+            np.maximum(cand["prev_high_n"], cand[f_hi_col]),
+            np.minimum(cand["prev_low_n"], cand[f_lo_col]),
+        )
+        cand["_rank_score"] = cand["alpha_score"]
     cand["struct_stop_ref"] = np.where(
         cand["right"] == "C",
         cand["fut_ref_price"] - strat_cfg.underlying_atr_stop * cand["atr_14"],
         cand["fut_ref_price"] + strat_cfg.underlying_atr_stop * cand["atr_14"],
     )
 
-    cand = cand.sort_values("alpha_score", ascending=False)
+    cand = cand.sort_values("_rank_score", ascending=False).drop(columns=["_rank_score"])
     if strat_cfg.one_per_underlying:
         cand = cand.drop_duplicates(["exchange", "product"], keep="first")
     return cand.head(strat_cfg.top_k_per_day * 2).reset_index(drop=True)

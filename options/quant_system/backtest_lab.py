@@ -38,11 +38,11 @@ def precompute_enriched_panel(
             f_cached = pd.read_parquet(f_pq)
             o_cached = pd.read_parquet(o_pq)
             if "score_M4_TripleResonance" not in o_cached.columns or "inv_chg_20d" not in f_cached.columns:
-                drop_fund_cols = ["carry_ann", "prod_oi", "oi_chg_5d", "inv_level", "inv_chg_20d", "inv_zscore_60d"]
+                drop_fund_cols = ["carry_ann", "prod_oi", "oi_chg_5d", "inv_level", "inv_chg_20d", "inv_zscore_60d", "inv_reliable"]
                 f_base = f_cached.drop(columns=[c for c in drop_fund_cols if c in f_cached.columns])
                 f_cached = attach_causal_fundamental_features(f_base, lake_dir=base_cfg.lake_dir, use_akshare_network=True)
                 o_base = o_cached.drop(columns=[c for c in drop_fund_cols if c in o_cached.columns])
-                f_fund_slice = f_cached[["trade_date", "exchange", "underlying_contract", "inv_level", "inv_chg_20d", "inv_zscore_60d", "carry_ann", "oi_chg_5d"]]
+                f_fund_slice = f_cached[["trade_date", "exchange", "underlying_contract", "inv_level", "inv_chg_20d", "inv_zscore_60d", "inv_reliable", "carry_ann", "oi_chg_5d"]]
                 o_cached = o_base.merge(f_fund_slice, on=["trade_date", "exchange", "underlying_contract"], how="left")
                 o_cached = compute_fundamental_resonance_scores(o_cached, base_cfg.strategy)
                 f_cached.to_parquet(f_pq, index=False)
@@ -65,7 +65,7 @@ def precompute_enriched_panel(
         "ema_fast", "ema_slow", "prev_high_n", "prev_low_n",
         "fut_vol_ratio", "mom_20" if "mom_20" in fut_feat.columns else "mom_10", "rv_20",
         "rv_cone_p25", "rv_cone_p50", "rv_cone_p75", "rv_cone_min", "rv_cone_max",
-        "inv_level", "inv_chg_20d", "inv_zscore_60d", "carry_ann", "oi_chg_5d",
+        "inv_level", "inv_chg_20d", "inv_zscore_60d", "inv_reliable", "carry_ann", "oi_chg_5d",
     ]
     fut_renamed = fut_feat[fut_merge_cols].rename(
         columns={"open": "fut_open", "high": "fut_high", "low": "fut_low"}

@@ -73,7 +73,10 @@ def compute_initial_order_lots(
     liq_cfg: LiquidityConfig,
     strat_cfg: StrategyConfig,
 ) -> tuple[int, int]:
-    """Return `(initial_lots, reserved_second_tranche_lots)` under strict cash & risk caps."""
+    """Return `(initial_lots, reserved_second_tranche_lots)` sized strictly by per-lot option premium consumption.
+
+    Capital consumed per option lot = `entry_fill_price * multiplier + 2 * fee_per_lot` (never futures notional/margin).
+    """
     if entry_fill_price <= 0 or multiplier <= 0 or equity <= 0:
         return 0, 0
 
@@ -85,8 +88,9 @@ def compute_initial_order_lots(
 
     target_qty = int(eff_budget // unit_cost)
     # Graceful 1-lot fallback for higher-multiplier varieties if within single_lot_fallback_max_pct
+    fb_pct = float(risk_cfg.single_lot_fallback_max_pct or risk_cfg.risk_per_trade_pct)
     if target_qty == 0:
-        fallback_cap = min(equity * risk_cfg.single_lot_fallback_max_pct, und_room, port_room, cash * 0.98)
+        fallback_cap = min(equity * fb_pct, und_room, port_room, cash * 0.98)
         if unit_cost <= fallback_cap:
             target_qty = 1
 
@@ -94,7 +98,8 @@ def compute_initial_order_lots(
         return 0, 0
 
     liq_cap = max(1, int(max(avail_volume, 1) * liq_cfg.max_volume_participation))
-    target_qty = min(target_qty, liq_cap)
+    max_order_cap = max(1, int(getattr(risk_cfg, "max_lots_per_order", 30) or 30))
+    target_qty = min(target_qty, liq_cap, max_order_cap)
 
     if strat_cfg.scaling_mode == "S1_SplitConfirm" and target_qty >= 2:
         init_qty = max(1, target_qty // 2)

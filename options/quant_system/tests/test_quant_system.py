@@ -585,6 +585,176 @@ class TestQuantOptionSystem(unittest.TestCase):
         # Daytime-only AP stays untouched
         self.assertAlmostEqual(float(ap["fut_ref_price"]), 7800.0)
 
+    def test_otm_option_premium_lot_sizing_and_realtime_direct_entry(self) -> None:
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+        from options.quant_system.signals_entry import filter_and_rank_watchlist
+        from options.quant_system.strategy_engine import QuoteTick, RealtimeOptionStrategyEngine
+
+        cfg = SystemConfig()
+        self.assertTrue(cfg.strategy.otm_only)
+
+        # 1. Verify ITM options are strictly excluded and cheap OTM options get multi-lot sizing from option price (not futures!)
+        cross_df = pd.DataFrame([
+            # ITM Call (strike 5900 < fut 6000) -> MUST be filtered out by otm_only=True
+            {
+                "exchange": "CZCE", "product": "TA", "series_id": "TA703", "tq_symbol": "CZCE.TA703C5900",
+                "contract": "TA703C5900", "underlying_contract": "TA703", "right": "C", "strike": 5900.0,
+                "mkt_price": 210.0, "option_tick": 0.5, "multiplier": 5.0, "fee_per_lot": 1.0,
+                "volume": 900, "open_interest": 3000, "series_vol": 20000, "series_oi": 60000,
+                "dte": 40, "abs_delta": 0.58, "is_otm": False,
+                "fut_ref_price": 6000.0, "fut_open": 5980.0, "fut_high": 6010.0, "fut_low": 5970.0,
+                "atr_14": 100.0, "ema_fast": 5960.0, "ema_slow": 5900.0,
+                "prev_high_n": 6050.0, "prev_low_n": 5880.0, "fut_vol_ratio": 1.1, "mom_10": 0.03,
+                "alpha_score": 0.45, "expiry_date": "2027-02-03", "iv": 0.22, "bid": 208.0, "ask": 211.0,
+            },
+            # Cheap OTM Call (strike 6300 > fut 6000): option price 36.0 * 5 = 180 RMB/lot (vs 30,000 RMB futures notional!)
+            {
+                "exchange": "CZCE", "product": "TA", "series_id": "TA703", "tq_symbol": "CZCE.TA703C6300",
+                "contract": "TA703C6300", "underlying_contract": "TA703", "right": "C", "strike": 6300.0,
+                "mkt_price": 36.0, "option_tick": 0.5, "multiplier": 5.0, "fee_per_lot": 1.0,
+                "volume": 600, "open_interest": 4000, "series_vol": 20000, "series_oi": 60000,
+                "dte": 40, "abs_delta": 0.22, "is_otm": True,
+                "fut_ref_price": 6000.0, "fut_open": 5980.0, "fut_high": 6010.0, "fut_low": 5970.0,
+                "atr_14": 100.0, "ema_fast": 5960.0, "ema_slow": 5900.0,
+                "prev_high_n": 6180.0, "prev_low_n": 5880.0, "fut_vol_ratio": 1.1, "mom_10": 0.03,
+                "alpha_score": 0.32, "expiry_date": "2027-02-03", "iv": 0.21, "bid": 35.0, "ask": 36.5,
+            },
+        ])
+        direct_cfg = replace(cfg.strategy, entry_mode="Realtime_OTM_Direct")
+        w_df = filter_and_rank_watchlist(cross_df, cfg.liquidity, direct_cfg)
+        self.assertEqual(len(w_df), 1)
+        self.assertEqual(str(w_df.iloc[0]["tq_symbol"]), "CZCE.TA703C6300")
+        # Direct trigger is fut_ref_price + 0.05 * ATR = 6005.0 (not 6180 5-day high!)
+        self.assertAlmostEqual(float(w_df.iloc[0]["breakout_trigger"]), 6005.0)
+
+        # 2. Verify RealtimeOptionStrategyEngine fires immediately on tick (no 15m wait), sizes multi-lots by option price,
+        #    accepts 1-lot top-of-book depth & 3-tick cheap-OTM spread, and re-arms after unfilled cancel!
+        watchlist = [{
+            "tq_symbol": "CZCE.TA703C6300",
+            "exchange": "CZCE",
+            "product": "TA",
+            "entry_mode": "Realtime_OTM_Direct",
+            "is_otm": True,
+            "right": "C",
+            "strike": 6300.0,
+            "mkt_price": 36.5,
+            "breakout_trigger": 6005.0,
+            "struct_stop_ref": 5820.0,
+            "atr_14": 100.0,
+            "open_interest": 4000,
+            "suggested_lots": 30,
+            "expiry_date": "2027-02-03",
+        }]
+        eng = RealtimeOptionStrategyEngine(cfg, watchlist, persist_positions=False)
+        tz = ZoneInfo("Asia/Shanghai")
+        t0 = datetime(2026, 12, 21, 11, 20, 5, tzinfo=tz)
+
+        # Option tick with 1-lot ask depth & 3-tick spread (35.0 / 36.5 on 0.5 tick = 4.2%, 187.5 RMB/lot)
+        eng.on_quote_tick(QuoteTick("TA703C6300.CZCE", 36.0, 40, t0, bid1=35.0, ask1=36.5, bid_vol1=2, ask_vol1=1, source="simnow_ctp_md"), 300_000.0)
+        intents = eng.on_quote_tick(QuoteTick("TA703.CZCE", 6008.0, 50000, t0, source="simnow_ctp_md"), 300_000.0)
+        self.assertEqual(len(intents), 1)
+        # 9,000 RMB budget / (37.5 * 5 + 2) = 47 -> capped at max_lots_per_order = 30 lots (not 1 lot!)
+        self.assertEqual(intents[0].qty, 30)
+        self.assertAlmostEqual(intents[0].limit_price, 37.5)
+
+        # Unfilled stale order cancel with 0s cooldown must re-arm contract for next tick!
+        eng.clear_pending_entry("TA703C6300.CZCE", filled=False, cooldown_sec=0.0)
+        intents_retry = eng.on_quote_tick(QuoteTick("TA703.CZCE", 6010.0, 50100, t0, source="simnow_ctp_md"), 300_000.0)
+        self.assertEqual(len(intents_retry), 1)
+        self.assertEqual(intents_retry[0].qty, 30)
+
+    def test_inventory_calendar_lookback_zero_reset_staleness_and_auto_refresh(self) -> None:
+        from unittest.mock import patch
+        from options.quant_system import fundamental_factors as ff
+
+        # 1. Monthly delivery zero-reset (like DCE EB) must be flagged unreliable & neutralized to 0.0
+        eb_sparse = pd.DataFrame([
+            {"product": "EB", "report_date": "2026-09-28", "inv_level": 1774.0},
+            {"product": "EB", "report_date": "2026-09-30", "inv_level": 0.0},
+            {"product": "EB", "report_date": "2026-10-27", "inv_level": 3138.0},
+            {"product": "EB", "report_date": "2026-10-30", "inv_level": 0.0},
+            {"product": "EB", "report_date": "2026-11-27", "inv_level": 260.0},
+            {"product": "EB", "report_date": "2026-11-30", "inv_level": 0.0},
+            {"product": "EB", "report_date": "2026-12-03", "inv_level": 200.0},
+            {"product": "EB", "report_date": "2026-12-25", "inv_level": 2440.0},
+        ])
+        eb_feat = ff.compute_causal_inventory_features(eb_sparse)
+        last_eb = eb_feat.iloc[-1]
+        self.assertFalse(bool(last_eb["inv_reliable"]))
+        self.assertEqual(float(last_eb["inv_chg_20d"]), 0.0)
+        self.assertEqual(float(last_eb["inv_zscore_60d"]), 0.0)
+
+        # 2. Multi-month gap (like TA 99qh -> EM) must NOT jump across months to compute spurious change
+        ta_gap = pd.DataFrame([
+            {"product": "TA", "report_date": "2025-11-19", "inv_level": 111696.0},
+            {"product": "TA", "report_date": "2026-09-16", "inv_level": 2000.0},
+            {"product": "TA", "report_date": "2026-10-20", "inv_level": 1600.0},
+        ])
+        ta_feat = ff.compute_causal_inventory_features(ta_gap)
+        row_sep = ta_feat.loc[ta_feat["report_date"] == "2026-09-16"].iloc[0]
+        row_oct = ta_feat.loc[ta_feat["report_date"] == "2026-10-20"].iloc[0]
+        self.assertFalse(bool(row_sep["inv_reliable"]))
+        self.assertEqual(float(row_sep["inv_chg_20d"]), 0.0)
+        # 2026-10-20 is 34 calendar days after 2026-09-16 (within [28, 45]d window) and no zeros -> reliable -20%
+        self.assertTrue(bool(row_oct["inv_reliable"]))
+        self.assertAlmostEqual(float(row_oct["inv_chg_20d"]), -0.20, places=6)
+
+        # 3. Staleness guard (>14 calendar days) in attach_causal_fundamental_features & resonance zero-out
+        with tempfile.TemporaryDirectory() as tmp:
+            lake_tmp = Path(tmp)
+            dates = pd.date_range("2026-10-15", "2026-12-03", freq="B").strftime("%Y-%m-%d").tolist()
+            inv_cached = pd.DataFrame({
+                "product": ["CU"] * len(dates),
+                "report_date": dates,
+                "inv_level": [10000.0 - i * 100.0 for i in range(len(dates))],
+            })
+            inv_cached.to_parquet(lake_tmp / "akshare_inventory_1d.parquet", index=False)
+
+            # Query on 2026-12-25 (22 calendar days after 2026-12-03) offline -> must reject stale inventory!
+            fut_stale = pd.DataFrame([
+                {"trade_date": "2026-12-25", "exchange": "SHFE", "product": "CU", "underlying_contract": "cu2702", "close": 92800.0, "settlement": 92800.0, "volume": 50000, "open_interest": 120000},
+                {"trade_date": "2026-12-25", "exchange": "SHFE", "product": "CU", "underlying_contract": "cu2704", "close": 92200.0, "settlement": 92200.0, "volume": 30000, "open_interest": 80000},
+            ])
+            enr_stale = ff.attach_causal_fundamental_features(fut_stale, lake_dir=lake_tmp, use_akshare_network=False)
+            self.assertFalse(bool(enr_stale.iloc[0]["inv_reliable"]))
+            self.assertEqual(float(enr_stale.iloc[0]["inv_chg_20d"]), 0.0)
+
+            # Verify compute_fundamental_resonance_scores sets fund_inv_score = 0.0 when inv_reliable is False
+            scored_unrel = ff.compute_fundamental_resonance_scores(
+                pd.DataFrame([{
+                    "right": "C", "score_M3_DualResonance": 0.35, "inv_level": 200.0,
+                    "inv_chg_20d": -0.88, "inv_zscore_60d": -2.0, "inv_reliable": False,
+                    "carry_ann": 0.0, "oi_chg_5d": 0.0,
+                }]),
+                StrategyConfig(),
+            )
+            self.assertEqual(float(scored_unrel.iloc[0]["fund_inv_score"]), 0.0)
+            self.assertEqual(float(scored_unrel.iloc[0]["fund_composite"]), 0.0)
+
+            # 4. Auto-refresh triggers when cached max_report_date (2026-12-03) lags target_date (2026-12-25) by >2 days,
+            #    and respects cooldown on immediate second call!
+            fetched_calls: list[str] = []
+
+            def _fake_fetch(prod: str) -> pd.DataFrame:
+                fetched_calls.append(prod)
+                return pd.DataFrame([
+                    {"product": prod, "report_date": "2026-12-25", "inv_level": 8519.0},
+                ])
+
+            with patch.object(ff, "_fetch_single_variety_inventory", side_effect=_fake_fetch):
+                refreshed = ff.load_or_build_akshare_inventory_lake(
+                    lake_dir=lake_tmp, products=["CU"], target_date="2026-12-25",
+                )
+                self.assertEqual(fetched_calls, ["CU"])
+                self.assertEqual(str(refreshed["report_date"].max()), "2026-12-25")
+
+                # Historical backtest target_date <= cached max date -> zero network calls
+                ff.load_or_build_akshare_inventory_lake(
+                    lake_dir=lake_tmp, products=["CU"], target_date="2026-11-20",
+                )
+                self.assertEqual(len(fetched_calls), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

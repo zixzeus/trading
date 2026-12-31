@@ -146,7 +146,7 @@ def stop_existing_daemon(pid_file: Path) -> dict[str, object]:
 def launch_session(
     session: str,
     ctp_env: str = "simnow",
-    wait_sec: float = 25.0,
+    wait_sec: float = 40.0,
     refresh_watchlist_override: Optional[bool] = None,
 ) -> dict[str, object]:
     os.chdir(REPO_ROOT)
@@ -241,7 +241,7 @@ def main() -> None:
     p = argparse.ArgumentParser(description="Launch SimNow ctpbee strategy daemon for a trading session")
     p.add_argument("--session", choices=["morning", "afternoon", "night"], required=True)
     p.add_argument("--ctp-env", choices=["simnow", "simnow_7x24"], default="simnow")
-    p.add_argument("--wait-sec", type=float, default=25.0)
+    p.add_argument("--wait-sec", type=float, default=40.0)
     p.add_argument(
         "--no-refresh-watchlist",
         action="store_true",

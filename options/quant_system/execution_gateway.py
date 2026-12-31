@@ -115,7 +115,10 @@ class PreTradeRiskFirewall:
                 reasons.append("G5_EMPTY_OR_CROSSED_BOOK")
             else:
                 mid = 0.5 * (intent.bid + intent.ask)
-                if (intent.ask - intent.bid) / mid > self.liq_cfg.max_relative_spread:
+                rel_spread = (intent.ask - intent.bid) / mid
+                max_ticks = int(getattr(self.liq_cfg, "max_spread_ticks", 0) or 0)
+                tick_spread = (intent.ask - intent.bid) / intent.option_tick if intent.option_tick > 0 else 999.0
+                if rel_spread > self.liq_cfg.max_relative_spread and (max_ticks <= 0 or tick_spread > max_ticks + 1e-6):
                     reasons.append("G5_WIDE_BID_ASK_SPREAD")
                 max_ceil = round_to_tick(intent.ask + self.exec_cfg.limit_slippage_ticks * intent.option_tick, intent.option_tick)
                 if intent.limit_price > max_ceil + 1e-6:
@@ -123,11 +126,12 @@ class PreTradeRiskFirewall:
             if intent.ask_size is not None and intent.ask_size < min(intent.qty, self.liq_cfg.min_book_depth):
                 reasons.append("G5_INSUFFICIENT_ASK_DEPTH")
 
-        # Gate 6 & 7: Single-trade, per-underlying, and portfolio premium risk caps (applied on OPEN)
+        # Gate 6 & 7: Single-trade, per-underlying, and portfolio option-premium risk caps (applied on OPEN)
         if intent.offset == "OPEN":
             order_cost = intent.limit_price * intent.multiplier * intent.qty + 2.0 * intent.fee_per_lot * intent.qty
+            fb_pct = float(self.risk_cfg.single_lot_fallback_max_pct or self.risk_cfg.risk_per_trade_pct)
             max_single = equity * (
-                self.risk_cfg.single_lot_fallback_max_pct if intent.qty == 1 else self.risk_cfg.risk_per_trade_pct * 1.05
+                fb_pct if intent.qty == 1 else self.risk_cfg.risk_per_trade_pct * 1.05
             )
             if order_cost > max_single:
                 reasons.append("G6_SINGLE_TRADE_BUDGET_EXCEEDED")
